@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-better-compact"><img src="https://img.shields.io/npm/v/dsh-better-compact.svg" alt="npm 版本"></a>
   <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/github/license/omdsh-dev/dsh-better-compact?color=blue"></a>
-  <a href="package.json"><img alt="DSH 0.2.3-alpha.3" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2-4B32C3"></a>
+  <a href="package.json"><img alt="DSH 0.3.0-alpha.1" src="https://img.shields.io/badge/DSH-0.3.0--alpha.1-4B32C3"></a>
   <a href="https://github.com/omdsh-dev/dsh-better-dsh"><img alt="Part of Better DSH" src="https://img.shields.io/badge/part%20of-dsh--better--dsh-2F80B7"></a>
 </p>
 
@@ -29,7 +29,7 @@
 - native / goal / file-handoff / custom 四种模式（custom 提示词默认填入 goal 指令模板）
 - 预算、阈值、headroom 与保留策略
 - 摘要模型 / 路由 / 输出预留
-- 检查点摘要可渲染成图片附加（[summaryImage](docs/SUMMARY-IMAGE.md)）：固定 Noto Sans SC 字体，设置页一键从 npm 下载（源站优先，镜像回退），跨设备排版一致
+- 检查点摘要可渲染成图片附加（[summaryImage](docs/SUMMARY-IMAGE.md)）：固定 Noto Sans SC 字体，设置页一键从 npm 下载（源站优先，镜像回退），跨设备排版一致；字号、行高、边距与页码可在设置页调整，默认 12px/17px/22px/无页码
 - 只读诊断与实时过程可视化
 
 <p align="center">
@@ -43,7 +43,7 @@
 
 ```sh
 # 只安装这个插件
-dsh plugin --profile <profile> add dsh-better-compact@0.5.3-alpha.1
+dsh plugin --profile <profile> add dsh-better-compact@0.5.4-alpha.1
 
 # 或安装 Better DSH（会自动带上所有独立插件）
 dsh plugin --profile <profile> add dsh-better-dsh@0.12.0-alpha.1
@@ -60,7 +60,7 @@ dsh plugin --profile <profile> add dsh-better-dsh@0.12.0-alpha.1
 | 稳定行 id | `dsh-better-compact + dsh-better-compact-engine` |
 | 入口 / 工具 | 压缩引擎行 · `/better-compact/api/inspect` · 压缩设置页 |
 | 设置 | 模式、auto、阈值 / headroom / 保留、摘要模型、重试、模型规则 |
-| npm 包 | `dsh-better-compact@0.5.3-alpha.1` |
+| npm 包 | `dsh-better-compact@0.5.4-alpha.1` |
 | 仓库 | https://github.com/omdsh-dev/dsh-better-compact |
 
 ## 设置

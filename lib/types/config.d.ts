@@ -50,6 +50,10 @@ export interface ConfigDefaults {
     readonly customPrompt: string;
     readonly cachePriority: boolean;
     readonly summaryImage: boolean;
+    readonly summaryImageFontSize: number;
+    readonly summaryImageLineHeight: number;
+    readonly summaryImagePadding: number;
+    readonly summaryImagePageIndex: boolean;
     /** `null` means "follow headroomTokens". */
     readonly maxTokens: number | null;
     readonly compactionRetries: number;
@@ -95,6 +99,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     customPrompt: z<string, string, "volatile-defined">;
     cachePriority: z<boolean, boolean, "volatile-defined">;
     summaryImage: z<boolean, boolean, "volatile-defined">;
+    summaryImageFontSize: z<number, number, "volatile-defined">;
+    summaryImageLineHeight: z<number, number, "volatile-defined">;
+    summaryImagePadding: z<number, number, "volatile-defined">;
+    summaryImagePageIndex: z<boolean, boolean, "volatile-defined">;
     maxTokens: z<number, number, "volatile">;
     compactionRetries: z<number, number, "volatile-defined">;
     maxOverflowRetries: z<number, number, "volatile-defined">;
@@ -136,6 +144,10 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     customPrompt: z<string, string, "volatile-defined">;
     cachePriority: z<boolean, boolean, "volatile-defined">;
     summaryImage: z<boolean, boolean, "volatile-defined">;
+    summaryImageFontSize: z<number, number, "volatile-defined">;
+    summaryImageLineHeight: z<number, number, "volatile-defined">;
+    summaryImagePadding: z<number, number, "volatile-defined">;
+    summaryImagePageIndex: z<boolean, boolean, "volatile-defined">;
     maxTokens: z<number, number, "volatile">;
     compactionRetries: z<number, number, "volatile-defined">;
     maxOverflowRetries: z<number, number, "volatile-defined">;

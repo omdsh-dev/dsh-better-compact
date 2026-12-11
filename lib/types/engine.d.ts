@@ -176,7 +176,8 @@ export declare class BetterCompactEngine extends BasicCompactionEngine {
      * @param text - final checkpoint text to rasterize.
      * @param agent - owner of the compacted session, named in the page title.
      * @param signal - cancellation forwarded to model-capability resolution.
-     * @returns the caption block followed by one image block per rendered page.
+     * @returns the caption block, the exact-string list when the checkpoint has
+     *   any, then one image block per rendered page.
      * @throws {LlmError} with code BETTER_COMPACT_IMAGE on any failure.
      */
     summaryImageBlocks(text: string, agent: Agent, signal?: AbortSignal): Promise<ContentBlock[]>;

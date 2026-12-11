@@ -15,8 +15,7 @@
  * The payload shape is owned by `shared/contract.ts` so the settings page and
  * this route cannot drift; every unknown field stays `null`.
  */
-import { Session } from '@deepseek-ai/dsh-session';
-import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Message } from '@deepseek-ai/dsh-llm';
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter';
 import { INSPECT_PATH } from './shared/contract.ts';

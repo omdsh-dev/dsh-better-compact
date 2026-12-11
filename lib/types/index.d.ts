@@ -110,6 +110,10 @@ declare const _default: {
         customPrompt: import("@deepseek-ai/schemastery").default<string, string, "volatile-defined">;
         cachePriority: import("@deepseek-ai/schemastery").default<boolean, boolean, "volatile-defined">;
         summaryImage: import("@deepseek-ai/schemastery").default<boolean, boolean, "volatile-defined">;
+        summaryImageFontSize: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
+        summaryImageLineHeight: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
+        summaryImagePadding: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
+        summaryImagePageIndex: import("@deepseek-ai/schemastery").default<boolean, boolean, "volatile-defined">;
         maxTokens: import("@deepseek-ai/schemastery").default<number, number, "volatile">;
         compactionRetries: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
         maxOverflowRetries: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
@@ -151,6 +155,10 @@ declare const _default: {
         customPrompt: import("@deepseek-ai/schemastery").default<string, string, "volatile-defined">;
         cachePriority: import("@deepseek-ai/schemastery").default<boolean, boolean, "volatile-defined">;
         summaryImage: import("@deepseek-ai/schemastery").default<boolean, boolean, "volatile-defined">;
+        summaryImageFontSize: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
+        summaryImageLineHeight: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
+        summaryImagePadding: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
+        summaryImagePageIndex: import("@deepseek-ai/schemastery").default<boolean, boolean, "volatile-defined">;
         maxTokens: import("@deepseek-ai/schemastery").default<number, number, "volatile">;
         compactionRetries: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;
         maxOverflowRetries: import("@deepseek-ai/schemastery").default<number, number, "volatile-defined">;

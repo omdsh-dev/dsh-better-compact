@@ -4,7 +4,7 @@
  * The compaction engine can attach a summary as image(s) instead of text blocks
  * (`config.summaryImage`); this module is the only place that touches pixels.
  * It rasterizes a checkpoint text into one or more white PNG pages with a
- * monospace body, a muted header line, and an `n/total` page index.
+ * monospace body and a small `n/total` page index.
  *
  * Two upstream budgets shape the layout, and neither is negotiable:
  *
@@ -35,24 +35,33 @@
  * canvas, so the same request still produces the same bytes on the same machine.
  */
 import type { SummaryImagePage, SummaryImageRequest } from './shared/contract.ts';
-/** Required render options: the fixed face plus an optional page cap. */
+/** Required render options: the fixed face plus the page layout and cap. */
 export interface SummaryImageRenderOptions {
     /** Absolute path of the installed fixed font file. */
     readonly fontPath: string;
     /** Hard page cap; defaults to `SUMMARY_IMAGE_MAX_PAGES`. */
     readonly maxPages?: number;
+    /** Body size in pixels, 9–16; defaults to the measured optimum (12). */
+    readonly fontSize?: number;
+    /** Body leading in pixels, 12–30 and at least fontSize + 3; defaults to 17. */
+    readonly lineHeight?: number;
+    /** Page inset in pixels, 8–44; defaults to 22. */
+    readonly padding?: number;
+    /** Draw the `n/total` page index; defaults to false. */
+    readonly pageIndex?: boolean;
 }
 /**
  * Render a checkpoint summary as PNG page image(s).
  *
- * The text is wrapped to a fixed 860px-wide white page with the default layout;
- * when that needs more pages than `maxPages`, the text is re-wrapped once on the
- * compact layout so the summary still fits. Content beyond `maxPages` after the
- * retry is dropped with an explicit omission marker on the last page, so the
- * caller never receives an unbounded image list and nothing disappears silently.
- * @param request - the checkpoint text and its header line.
- * @param options - the fixed font path and the hard page cap.
+ * The text is wrapped to a fixed 860px-wide white page with the requested
+ * layout; when that needs more pages than `maxPages`, the text is re-wrapped
+ * once with 2px smaller type so the summary still fits. Content beyond
+ * `maxPages` after the retry is dropped with an explicit omission marker on the
+ * last page, so the caller never receives an unbounded image list and nothing
+ * disappears silently.
+ * @param request - the checkpoint text and its caller-owned label.
+ * @param options - the fixed font path, page cap, and body layout.
  * @returns one page per chunk of body text, in order; always at least one page.
- * @throws Error when `@napi-rs/canvas` cannot load or the fixed font is unusable.
+ * @throws Error when an option is out of range, `@napi-rs/canvas` cannot load, or the fixed font is unusable.
  */
 export declare function renderSummaryImages(request: SummaryImageRequest, options: SummaryImageRenderOptions): Promise<readonly SummaryImagePage[]>;
