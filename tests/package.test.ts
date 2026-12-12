@@ -88,7 +88,7 @@ test('package metadata matches the published contract', () => {
   ])
 })
 
-test('build scripts drive tsdown plus a declaration build, with no prepare hook', () => {
+test('build scripts drive tsdown plus a declaration build with prepare hook', () => {
   // The repository has .tsx component tests; Node's native type stripping cannot
   // run JSX, so the test script must load the tsx loader.
   // The runner must load TypeScript through tsx AND explicitly cover .tsx:
@@ -101,10 +101,7 @@ test('build scripts drive tsdown plus a declaration build, with no prepare hook'
   assert.match(pkg.scripts.build, /\btsdown\b/, 'build must run tsdown')
   assert.match(pkg.scripts.build, /tsc -p tsconfig\.build\.json/, 'build must emit lib/types declarations')
   assert.match(pkg.scripts.typecheck, /tsc .*--noEmit/, 'typecheck must run tsc --noEmit')
-  // Prebuilt-in-tarball strategy: lib/ is committed, so no install-time build.
-  for (const hook of ['prepare', 'prepublishOnly', 'prepack']) {
-    assert.equal(pkg.scripts[hook], undefined, `${hook} must stay out of the prebuilt strategy`)
-  }
+  assert.equal(pkg.scripts.prepare, 'npm run build', 'prepare must build lib/ before packing/publishing')
 })
 
 test('entry points resolve to the built lib/ artifacts, not to TypeScript sources', () => {
@@ -261,7 +258,7 @@ test('the preset is a verbatim installed-standard copy with one row replaced', (
   assert.deepEqual(preset, expected)
 })
 
-test('release workflow rebuilds lib/ and refuses a drifted artifact tree', { skip: existsSync(at('.github', 'workflows', 'release.yml')) ? false : 'this monorepo copy has no package-level release workflow; the standalone repository owns publishing' }, () => {
+test('release workflow builds lib/ before typecheck, test and publish', { skip: existsSync(at('.github', 'workflows', 'release.yml')) ? false : 'this checkout has no package-level release workflow' }, () => {
   const workflow = readFileSync(at('.github', 'workflows', 'release.yml'), 'utf8')
   assert.match(workflow, /release:\s*\n\s*types: \[published\]/)
   assert.match(workflow, /id-token: write/)
@@ -269,17 +266,12 @@ test('release workflow rebuilds lib/ and refuses a drifted artifact tree', { ski
   assert.match(workflow, /v\$\{version\}.*GITHUB_REF_NAME/s)
   assert.equal(workflow.includes('NPM_TOKEN'), false)
   assert.equal(workflow.includes('NODE_AUTH_TOKEN'), false)
-  // The peer type tree is linked from an installed host, then build + drift check.
+  // The peer type tree is linked from an installed host, then build + test + publish.
   assert.match(workflow, /node scripts\/link-dsh-types\.mjs/)
   assert.match(workflow, /npm run build/)
-  assert.match(workflow, /git diff[^\n]*--exit-code[^\n]*lib\//)
   assert.ok(
     workflow.indexOf('npm run build') < workflow.indexOf('npm publish'),
     'the artifact build must run before publish',
-  )
-  assert.ok(
-    workflow.indexOf('git diff --exit-code lib/') < workflow.indexOf('npm publish'),
-    'the artifact drift check must run before publish',
   )
 })
 
@@ -322,10 +314,9 @@ test('package files contain no design specs or temp artifacts', () => {
   for (const path of tracked) {
     assert.equal(/10-28-better-plugins|\.worktrees\/|node_modules\//.test(path), false, path)
   }
-  // The shipped entry points are build products kept in the repository.
-  assert.ok(tracked.includes('lib/index.js'))
-  assert.ok(tracked.includes('lib/engine.js'))
-  assert.ok(tracked.includes('lib/client.js'))
+  // lib/ is gitignored and generated at build/prepare time; manifest & patches are tracked.
+  assert.equal(tracked.includes('lib/index.js'), false, 'lib/ must not be tracked in git')
+  assert.equal(gitignoreEntries().includes('lib/'), true, '.gitignore must exclude lib/')
   assert.ok(tracked.includes('cordis.patch.yml'))
   assert.ok(tracked.includes('presets/better-compact.patch.yml'))
   assert.ok(tracked.includes('package.json'))

@@ -55,18 +55,8 @@ jobs:
       - name: Link DSH type tree
         run: node scripts/link-dsh-types.mjs --from .dsh-types/node_modules/@deepseek-ai
 
-      # The shipped lib/ is committed. Rebuilding proves the artifacts still
-      # match the sources: a stale lib/ would publish code nobody reviewed.
-      - name: Rebuild lib/
+      - name: Build lib/
         run: npm run build
-
-      - name: Fail on artifact drift
-        run: |
-          git add -A -- lib
-          if ! git diff --exit-code --cached -- lib/; then
-            echo '::error::lib/ is out of date; run npm run build and commit the result'
-            exit 1
-          fi
 
       - name: Typecheck
         run: npm run typecheck
