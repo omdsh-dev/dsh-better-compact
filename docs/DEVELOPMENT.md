@@ -44,8 +44,8 @@ commits, docs, or the npm package.
 | [src/engine.ts](../src/engine.ts) | `BetterCompactEngine extends BasicCompactionEngine`: enhanced `summarize()`, preset-supersede guard, manual handoff continuation, failure classification. |
 | [src/config.ts](../src/config.ts) | Single source of truth for defaults, schema, normalization, native projection, row keys. |
 | [src/budget.ts](../src/budget.ts) | Clearly marked adapter re-implementing the native capacity/retention/selection formulas and fixed-prefix pricing. |
-| [src/prompts.ts](../src/prompts.ts) | Goal/handoff instructions, authoritative-state rendering, output structure check, mode detection, conservative redaction, handoff document/continuation text. |
-| [src/state.ts](../src/state.ts) | Read-only goal/todo/question/job/child collection and continuation blockers. |
+| [src/prompts.ts](../src/prompts.ts) | Authoritative-state rendering (goal, Timeline, todos, pending work), custom variables, output structure check, mode detection, conservative redaction, handoff document/continuation text. |
+| [src/state.ts](../src/state.ts) | Read-only goal/timeline/todo/question/job/child collection and continuation blockers. |
 | [src/handoff.ts](../src/handoff.ts) | Per-attempt temp directory/path, owner-only write, permission stat, byte-for-byte read-back. |
 | [src/live.ts](../src/live.ts) | Process-local "summary in flight", classified-failure, and handoff-continuation outcome observations for inspect only; no durable claim. |
 | [src/identity.ts](../src/identity.ts) | Unwraps cordis service proxies (`symbols.original`) so preset-owned engines can be compared and recognized. |
@@ -214,26 +214,24 @@ cannot. No bundle or build step is involved:
 - `budget.test.ts` — exact native threshold/retention arithmetic, per-target
   overrides, capacity/retention errors, safe-cut tail retention, tool-pairing
   boundaries, fixed-prefix pricing.
-- `prompts.test.ts` — required sections, state rendering/caps, omission notes,
-  structure rejection, mode detection, redaction patterns, handoff document
-  composition, continuation text.
+- `prompts.test.ts` — unified 5-section structure, full state rendering (including Timeline), custom variables, structure rejection, mode detection, redaction patterns, handoff document composition, continuation text.
 - `handoff.test.ts` — temp directory/file uniqueness, POSIX `0600` and
   Windows synthetic-mode paths, read-back verification, empty-body rejection,
   path-safe session ids, explicit timestamps.
 - `engine.test.ts` — frozen snapshot, missing companion error, native delegation
   and native in-flight summary marking, goal state + effort + cache-shape
   request, unsupported effort, truncation / malformed-output rejection, handoff
-  file embedding and rawOutput redaction, ordered budget fallback (todos first,
-  then pending facts, then goal-only) with disclosure/omission recording, route
+  file embedding and rawOutput redaction, full-state instruction assembly and
+  over-window fail-closed budget rejection, route
   resolution, supersede identity, exactly-one continuation and blockers,
   continuation outcome recording.
-- `state.test.ts` — read-only goal/todo/question/job/child collection and every
+- `state.test.ts` — read-only goal/timeline/todo/question/job/child collection and every
   continuation blocker.
 - `inspect.test.ts` — `lastCompaction` status/trigger/mode projection (including
   recorded-error surfacing on an open bracket), budget/preview math with native
   framing, null-not-zero semantics, engine ownership for host/preset/foreign/
   cold sessions, handoff-continuation exposure, diagnostics for token-meter
-  failure and summary-budget omissions, live read-only behavior, 404/503
+  failure, live read-only behavior, 404/503
   mapping, cold `observeSession` path.
 - `fence.test.ts` — 401/403 ordering, missing-fence 503, registration waiting
   for both webServer and connection, 400/405, documented response shape and
@@ -394,13 +392,12 @@ touches the user's real profile or the running GUI.
 - Unknown configuration keys are rejected at load, including keys inside a
   `modelPolicies` entry. The error names the key and the supported set; a
   manual YAML typo should fail the row, not be ignored.
-- If an enhanced summary request cannot fit all authoritative state, the
-  instruction contains a `## Budget note` and inspect `diagnostics` reports what
-  was omitted. The fallback order is: drop todos (keep pending
-  questions/jobs/children), then goal-only, then no state.
-- If enhanced summaries fail with `BETTER_COMPACT_BUDGET`, the replayed span plus
-  `maxTokens` does not fit `contextWindow`; this is explicit rather than a silent
-  truncation. Use a larger model, lower `maxTokens`, or compact earlier.
+- Enhanced summaries always inject the complete authoritative state (goal,
+  Timeline task tree and open discussions, todos, pending questions, running
+  jobs, running child agents) without degrading or omitting sections. If the
+  request plus `maxTokens` exceeds `contextWindow`, the engine fails closed with
+  `BETTER_COMPACT_BUDGET` rather than silently dropping state. Use a larger
+  model, lower `maxTokens`, or compact earlier.
 - If a manual handoff reports `ManualCompactionError('summary')`, inspect the
   session log's `compaction/end.error`. Common causes: provider failure,
   truncation at the cap, missing required sections, handoff file write/read-back
@@ -423,8 +420,8 @@ The read-only payload is the shared contract the visual settings page renders; t
 - Keys: `activeConfig`, `requiresReload`, `sessionId`, `engine`, `diagnostics`,
   `budget`, `preview`, `lastCompaction`, `handoffContinuation`.
 - `diagnostics` is always a `string[]` (empty when nothing is wrong). It carries
-  token-meter or model-info failures, budget-capacity reasons, the last summary's
-  budget omission (`recordBudgetFallback`), and the engine-applicability reason.
+  token-meter or model-info failures, budget-capacity reasons, and the
+  engine-applicability reason.
   Render it as an informational/error list; it is not a second metric system.
 - `engine.owner`/`inspectApplies` decide whether the budget/preview sections are
   meaningful for this session. A foreign preset session returns
@@ -458,9 +455,9 @@ The read-only payload is the shared contract the visual settings page renders; t
    preset identity/metadata and the compaction group engine row. The package
    test compares it against the installed standard preset while
    `DSH_PACKAGE_ROOT` points at that install.
-3. Read authoritative todo/question wire views with one complete
-   `sessionProjections.snapshot(session, new Set(['todos', 'userQuestions']))`;
-   do not use the deprecated `stateOf` or partial `cachedSnapshot` reads.
+3. Read authoritative todo/question/timeline wire views with one complete
+   `sessionProjections.getProjections(session, new Set(['todos', 'userQuestions', 'timeline']))`;
+   do not use the deprecated `stateOf` or `snapshot` reads.
 4. Re-check the Web composition: which rows are preset-owned/disabled and
    whether the preset group still isolates `compaction`/`toolResultPruner`.
 5. Re-run unit tests and the smoke; then check the current GUI/URL only as part

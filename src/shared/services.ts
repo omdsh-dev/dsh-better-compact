@@ -64,15 +64,60 @@ export interface SessionView {
   readonly header?: { readonly parentSession?: string; readonly agentPreset?: string }
 }
 
-/** `sessionProjections` service face. */
+/** Raw task wire entry emitted by `@deepseek-ai/dsh-timeline`. */
+export interface TimelineWireTask {
+  readonly id: string
+  readonly parent: string | null
+  readonly title: string
+  readonly description?: string
+  readonly status: string
+  readonly done?: readonly [number, number]
+  readonly note?: string
+  readonly details?: string
+  readonly priority?: string | null
+}
+
+/** Raw tree wire entry emitted by `@deepseek-ai/dsh-timeline`. */
+export interface TimelineWireTree {
+  readonly id: string
+  readonly title: string
+  readonly description?: string
+  readonly tasks?: readonly TimelineWireTask[]
+}
+
+/** Raw annotation wire entry emitted by `@deepseek-ai/dsh-timeline`. */
+export interface TimelineWireAnnotation {
+  readonly id: string
+  readonly target:
+    | { readonly kind: 'tree'; readonly tree: string }
+    | { readonly kind: 'task'; readonly tree: string; readonly task: string }
+    | { readonly kind: 'report'; readonly report: string }
+  readonly text: string
+  readonly reply: { readonly text: string; readonly createdAt: number } | null
+  readonly control?: {
+    readonly action: 'pause' | 'resume'
+    readonly outcome: { readonly status: string; readonly at: number } | null
+  }
+}
+
+/** Raw `timeline` projection wire view emitted by `@deepseek-ai/dsh-timeline`. */
+export interface TimelineWireView {
+  readonly trees?: readonly TimelineWireTree[]
+  readonly annotations?: readonly TimelineWireAnnotation[]
+  readonly activeTreeId?: string | null
+  readonly error?: string | null
+}
+
+/** `sessionProjections` service face (DSH 0.3 `getProjections`). */
 export interface SessionProjectionsService {
-  snapshot(
+  getProjections(
     session: unknown,
     keys: ReadonlySet<string>,
   ): {
     readonly values: {
       readonly todos?: readonly TodoSnapshot[]
       readonly userQuestions?: { readonly active?: readonly PendingQuestion[] }
+      readonly timeline?: TimelineWireView
     }
   }
 }

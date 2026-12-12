@@ -10,7 +10,7 @@ import { GOAL_SECTIONS, HANDOFF_SECTIONS, HANDOFF_TITLE } from '../src/prompts.t
 import { SUMMARY_IMAGE_CAPTION } from '../src/shared/contract.ts'
 import { prepareCorruptTestHome, prepareEmptyTestHome, prepareTestFontHome } from './helpers/test-font.ts'
 import { readConfig } from '../src/config.ts'
-import { continuationOutcome, lastBudgetFallback, resetLiveRegistry } from '../src/live.ts'
+import { continuationOutcome, resetLiveRegistry } from '../src/live.ts'
 import { projectLastCompaction } from '../src/inspect.ts'
 import Engine from '../src/engine.ts'
 
@@ -25,7 +25,7 @@ type SummarizeAgent = Parameters<typeof Engine.prototype.summarize>[1]
  */
 interface EngineHooks {
   _estimateRequest(input: unknown, instruction: string): number
-  _chooseInstruction(input: unknown, state: unknown, info: unknown, maxTokens: number, sessionId: string): string
+  _chooseInstruction(input: unknown, state: unknown, info: unknown, maxTokens: number): string
   _resolveEffort(info: unknown): string | undefined
   _resolveRoute(agent: unknown): { target: { provider: string; model: string }; policy: unknown }
   _supersededByPreset(agent: unknown): boolean
@@ -142,10 +142,10 @@ async function makeEngine(
   ctx.provide('tokenMeter', services.tokenMeter ?? {})
   ctx.provide('sessions', services.sessions ?? {})
   // The native base registers its answered-route projection in the constructor
-  // and reads it from `summarize()`; a case may add its own snapshot on top.
+  // and reads it from `summarize()`; a case may add its own getProjections on top.
   ctx.provide('sessionProjections', {
     register: () => Promise.resolve({ stateOf: () => undefined }),
-    snapshot: () => ({ values: {} }),
+    getProjections: () => ({ values: {} }),
     ...(services.extra?.sessionProjections ?? {}),
   })
   for (const [name, value] of Object.entries(services.extra ?? {})) {
@@ -323,7 +323,23 @@ test('goal mode injects live authoritative state and passes effort/cache control
       extra: {
         goals: { get: () => goal },
         sessionProjections: {
-          snapshot: () => ({ values: { todos: [{ content: 'Run smoke', status: 'in_progress' }] } }),
+          getProjections: () => ({
+            values: {
+              todos: [{ content: 'Run smoke', status: 'in_progress' }],
+              timeline: {
+                activeTreeId: 'tree-1',
+                trees: [
+                  {
+                    id: 'tree-1',
+                    title: 'Ship timeline integration',
+                    tasks: [{ id: 'task-1', parent: null, title: 'Verify state', status: 'active', done: [1, 2], note: 'halfway' }],
+                  },
+                ],
+                annotations: [],
+                error: null,
+              },
+            },
+          }),
         },
         jobs: { list: () => [] },
         agents: { list: () => [] },
@@ -336,6 +352,8 @@ test('goal mode injects live authoritative state and passes effort/cache control
     assert.equal(calls.length, 1)
     assert.equal(calls[0]!.reasoningEffort, 'high')
     assert.ok(lastInstruction(calls[0]!).includes('Ship S2'))
+    assert.ok(lastInstruction(calls[0]!).includes('Active tree tree-1'))
+    assert.ok(lastInstruction(calls[0]!).includes('[active] task-1 [1/2]: Verify state — halfway'))
     assert.ok(lastInstruction(calls[0]!).includes('[in_progress] Run smoke'))
     assert.equal(calls[0]!.tools, undefined)
     assert.deepEqual(calls[0]!.toolHistory, { tools: [], updates: [] })
@@ -480,63 +498,53 @@ function budgetEngineLike(): BudgetEngineLike {
   }
 }
 
-test('_chooseInstruction drops todos first, discloses it, and keeps pending work', () => {
+test('_chooseInstruction always includes full authoritative state and fails closed only when the window is exceeded', () => {
   resetLiveRegistry()
   const engineLike = budgetEngineLike()
   const input = { messages: [{ role: 'system', content: text('x'.repeat(400)) }] }
   const state = {
     goal: { objective: 'goal', phase: 'active', roundsStarted: 1, maxGoalRounds: 2 },
-    todos: Array.from({ length: 40 }, (_, index) => ({ content: 't'.repeat(200), status: 'pending' })),
+    timeline: {
+      activeTreeId: 'tree-1',
+      activeTreeStatus: 'active',
+      trees: [
+        {
+          id: 'tree-1',
+          title: 'Active plan',
+          description: '',
+          status: 'active',
+          active: true,
+          total: 1,
+          done: 0,
+          unfinished: 1,
+          paused: 0,
+          blocked: 0,
+        },
+      ],
+      activeTasks: [
+        { id: 't-1', parent: null, title: 'Keep full context', status: 'active', done: [0, 1], priority: 'P0', note: '', details: '' },
+      ],
+      openAnnotations: [],
+      hasPendingPause: false,
+      error: null,
+    },
+    todos: Array.from({ length: 40 }, (_, index) => ({ content: `todo-${index}`, status: 'pending' })),
     questions: [{ callId: 'q-1', state: 'continued', questions: [{ id: 'q', question: 'Which provider?' }] }],
     jobs: [{ id: 'job-1', kind: 'bash', label: 'still running', status: 'running' }],
     children: [{ id: 'child-1', depth: 1 }],
   }
-  const info = { provider: 'p', id: 'm', name: 'm', context: { contextWindow: 1100 } }
-  const chosen = hooks._chooseInstruction.call(
-    engineLike,
-    input,
-    state,
-    info,
-    100,
-    'budget-fallback-session',
-  )
-  assert.match(chosen, /## Current Goal and Unresolved Requests/)
-  assert.equal(chosen.includes('Todos (authoritative'), false)
-  assert.match(
-    chosen,
-    /Budget note: only the goal, pending questions, running jobs, running child agents were included; todos were omitted to fit/,
-  )
+  const info = { provider: 'p', id: 'm', name: 'm', context: { contextWindow: 8000 } }
+  const chosen = hooks._chooseInstruction.call(engineLike, input, state, info, 100)
+  assert.match(chosen, /## Goal & Requests/)
+  assert.match(chosen, /Active tree tree-1/)
+  assert.match(chosen, /todo-0/)
+  assert.match(chosen, /todo-39/)
   assert.match(chosen, /Which provider\?/)
   assert.match(chosen, /job-1/)
   assert.match(chosen, /child-1/)
-  assert.deepEqual(lastBudgetFallback('budget-fallback-session')?.omitted, ['todos'])
+  assert.equal(chosen.includes('## Budget note'), false)
 
-  // When pending facts also do not fit, the instruction says everything that
-  // was dropped instead of silently losing them.
-  const bigState = {
-    ...state,
-    questions: [{
-      callId: 'q-2',
-      state: 'continued',
-      questions: [{ id: 'q', question: 'q'.repeat(4000) }],
-    }],
-  }
-  const goalOnly = hooks._chooseInstruction.call(
-    engineLike,
-    input,
-    bigState,
-    { ...info, context: { contextWindow: 1000 } },
-    100,
-    'budget-fallback-session',
-  )
-  assert.match(goalOnly, /only the goal was included; todos, pending questions, running jobs, running child agents were omitted/)
-  assert.deepEqual(lastBudgetFallback('budget-fallback-session')?.omitted, [
-    'todos',
-    'pending questions',
-    'running jobs',
-    'running child agents',
-  ])
-
+  // Exceeding the model context window fails closed rather than silently dropping state.
   assert.throws(
     () =>
       hooks._chooseInstruction.call(
@@ -545,7 +553,6 @@ test('_chooseInstruction drops todos first, discloses it, and keeps pending work
         state,
         { ...info, context: { contextWindow: 200 } },
         100,
-        'budget-fallback-session',
       ),
     (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_BUDGET',
   )

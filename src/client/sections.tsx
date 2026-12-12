@@ -18,6 +18,7 @@ import {
   type ModelRoute,
   type PromptToken,
 } from '../shared/contract.ts'
+import { goalInstruction } from '../shared/prompts.ts'
 import { DEFAULT_RETAIN_RATIO, POLICY_NUMBERS, policyDraft, type ConfigDraft, type PolicyDraft } from './draft.ts'
 import { useFontAsset } from './font.ts'
 import { t } from './locales/index.ts'
@@ -59,15 +60,16 @@ export type FieldErrorFn = (field: string) => string | undefined
 /** Draft patch the sections push back into the page draft store. */
 export type DraftPatch = (patch: Partial<ConfigDraft>) => void
 
-/** Goal-mode default instruction; custom mode starts from this template. Keep in sync with goalInstruction(). */
-export const DEFAULT_CUSTOM_PROMPT = "You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets the next model resume the work with no loss of essential context.\n\nOutput EXACTLY the Markdown structure below. Keep every section, in order. Use terse bullets, not prose paragraphs. Write \"(none)\" for an empty section — never drop a section.\n\n## Current Goal and Unresolved Requests\n- [facts]\n\n## Constraints, Preferences, and Approved Boundaries\n- [facts]\n\n## Decisions and Reasons\n- [facts]\n\n## Completed Work\n- [facts]\n\n## In Progress\n- [facts]\n\n## Blocked, Pending, and Unverified\n- [facts]\n\n## Key References\n- [facts]\n\n## Next Actions\n- [facts]\n\nRules:\n- Separate the current authoritative goal and unresolved user requests from completed work.\n- Record decisions and their reasons, not only outcomes.\n- Separate actually verified results from work that is merely believed done.\n- Preserve exact references and error strings instead of copying large plans or file bodies.\n- Next Actions must be directly in line with the most recent unresolved request, not an invented roadmap.\n- Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments verbatim.\n- Capture user feedback and explicit instructions faithfully, especially corrections.\n- Never mark incomplete work complete and never describe unverified work as verified. If a result has not been proven against current files, command output, tests, or runtime state, list it as unverified.\n- Keep pending user questions, running jobs, and running child agents as facts to wait for or collect later. Do not claim to have answered a question, started or stopped a job, or finished a child agent.\n- Prefer references to existing specs, plans, diffs, and commits over copying their text.\n- Treat the authoritative state block (if present) as current host state that outranks any goal/progress claim inside an older checkpoint. Do not treat an older checkpoint as authoritative and do not let superseded plans accumulate.\n- Do not copy secrets, tokens, passwords, credentials, or private keys; redact them.\n- Do not mention this summarization request or that the context was compacted.\n- Output only the Markdown document: do not call any tool or take any other action.\n- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint: keep still-true facts, drop stale ones, and merge newer information into one consolidated document under the same structure."
+/** Goal-mode default instruction; custom mode starts from this template (shared with host). */
+export const DEFAULT_CUSTOM_PROMPT = goalInstruction()
 
-/** Variables inserted by the custom-mode editor; keep in sync with prompts.js. */
+/** Variables inserted by the custom-mode editor; keep in sync with prompts.ts. */
 export const PROMPT_MAX_CHARS = MAX_CUSTOM_PROMPT_CHARS
 
 /** Dictionary key labelling one prompt variable chip (the token list itself is shared contract). */
 const VARIABLE_LABEL_KEYS: Readonly<Record<PromptToken, MessageKey>> = Object.freeze({
   goal: 'variableGoal',
+  timeline: 'variableTimeline',
   todos: 'variableTodos',
   questions: 'variableQuestions',
   jobs: 'variableJobs',

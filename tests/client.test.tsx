@@ -341,7 +341,7 @@ test('custom mode requires a prompt, inserts variables, warns on unknown tokens 
   await ui.clickElement(ui.modeCard('custom'))
   assert.match(ui.inputValue('customPrompt'), /## Next Actions/)
   assert.match(ui.inputValue('customPrompt'), /acting as a compaction engine/)
-  for (const section of ['## Current Goal and Unresolved Requests', '## Constraints, Preferences, and Approved Boundaries', '## Decisions and Reasons', '## Completed Work', '## In Progress', '## Blocked, Pending, and Unverified', '## Key References', '## Next Actions']) {
+  for (const section of ['## Goal & Requests', '## Constraints & Decisions', '## Progress & Status', '## Files & Codebase Context', '## Next Actions']) {
     assert.ok(ui.inputValue('customPrompt').includes(section), section)
   }
   assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, false, 'the goal default is a valid starting prompt')
@@ -350,6 +350,8 @@ test('custom mode requires a prompt, inserts variables, warns on unknown tokens 
   assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, true, 'clearing the prefilled prompt blocks saving')
   await ui.clickElement(ui.by('prompt-variable-goal'))
   assert.equal(ui.inputValue('customPrompt'), '{{goal}}')
+  await ui.clickElement(ui.by('prompt-variable-timeline'))
+  assert.equal(ui.inputValue('customPrompt'), '{{goal}}{{timeline}}')
   await ui.change('customPrompt', 'Keep {{todos}} and {{unknown}}')
   assert.match(ui.text(ui.by('prompt-warning')), /\{\{unknown\}\}/)
   assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, false)

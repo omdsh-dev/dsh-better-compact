@@ -73,7 +73,6 @@ import {
   customPromptVariables,
   redactContentBlocks,
   redactSecrets,
-  omittedStateNames,
   renderStateBlock,
 } from './prompts.ts'
 import type { PromptPolicyView } from './prompts.ts'
@@ -84,7 +83,6 @@ import {
   lastCompactionFailure,
   markSummaryEnd,
   markSummaryStart,
-  recordBudgetFallback,
   recordCompactionFailure,
   recordContinuationOutcome,
 } from './live.ts'
@@ -154,14 +152,6 @@ type ResolvedPolicy = ReturnType<typeof resolveTargetPolicy>
  * fields exist in that branch, and only these are read from it.
  */
 type SummaryRoutePolicy = Pick<ResolvedPolicy, 'summarizationProvider' | 'summarizationModel' | 'maxTokens'>
-
-/** One instruction candidate considered by the summary budget. */
-interface InstructionCandidate {
-  readonly block: { readonly text: string; readonly trimmed: boolean; readonly omitted: readonly string[] }
-  readonly stateOmitted?: true
-  readonly omittedState: readonly string[]
-  readonly keptState: readonly string[]
-}
 
 /** The exact argument the tool-schema estimator accepts; only its `tools` field is priced. */
 type ToolsHeader = Parameters<typeof estimateToolsTokens>[0]
@@ -512,93 +502,35 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Choose an instruction that fits the model context. Ordering keeps compact
-   * pending work (questions/jobs/children) before the often-large todo list, so
-   * a continuation checkpoint does not silently lose "wait for this" facts.
-   * Every omission is disclosed in the instruction and recorded for inspect.
+   * Build the full enhanced-mode instruction with complete authoritative state.
+   * Never degrades or drops state sections; fails closed with
+   * `BETTER_COMPACT_BUDGET` only if the whole request exceeds the model window.
    * @param input - replayed conversation prefix.
    * @param state - collected authoritative state.
    * @param info - resolved model facts for the summary target.
    * @param maxTokens - generation cap reserved for the summary.
-   * @param sessionId - session the omission record belongs to.
    * @returns the instruction text to send.
-   * @throws with code BETTER_COMPACT_BUDGET when nothing fits.
+   * @throws with code BETTER_COMPACT_BUDGET when the request exceeds contextWindow.
    */
   _chooseInstruction(
     input: SummarizationInput,
     state: ReturnType<typeof collectAuthoritativeState>,
     info: LlmResolvedModelInfo,
     maxTokens: number,
-    sessionId: string,
   ): string {
     const mode = this.mode as EnhancedMode
+    const instruction = buildInstruction(mode, renderStateBlock(state, mode))
     const contextWindow = info.context?.contextWindow
-    const present = omittedStateNames(state)
-    const full = renderStateBlock(state, mode)
-    const withoutTodos = present.includes('todos')
-      ? renderStateBlock({ ...state, todos: [] }, mode)
-      : null
-    const goalOnly = renderStateBlock(
-      {
-        goal: state.goal,
-        ...(state.goalError === undefined ? {} : { goalError: state.goalError }),
-        todos: [],
-        questions: [],
-        jobs: [],
-        children: [],
-      },
-      mode,
-    )
-    const empty: InstructionCandidate['block'] = { text: '', trimmed: false, omitted: [] }
-    const candidates: InstructionCandidate[] = [
-      { block: full, omittedState: [], keptState: present },
-      ...(withoutTodos === null
-        ? []
-        : [{
-            block: withoutTodos,
-            omittedState: ['todos'],
-            keptState: ['the goal', ...present.filter((name) => name !== 'todos')],
-          }]),
-      { block: goalOnly, omittedState: present, keptState: ['the goal'] },
-      { block: empty, stateOmitted: true, omittedState: present, keptState: [] },
-    ]
-    const seen = new Set<string>()
-    const unique = candidates.filter((candidate) => {
-      const key = `${candidate.stateOmitted === true ? 'omitted' : 'included'}\u0000${candidate.block.text}`
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
-    const record = (candidate: InstructionCandidate): void => {
-      const omitted = [
-        ...new Set([...candidate.omittedState, ...(candidate.block.trimmed ? candidate.block.omitted : [])]),
-      ]
-      if (omitted.length === 0) return
-      recordBudgetFallback(sessionId, omitted)
-      this.ctx.logger.warn(
-        `better-compact: summary budget omitted authoritative state (${omitted.join('; ')}); the checkpoint instruction discloses the omission`,
-      )
-    }
-    if (contextWindow === undefined) {
-      record(unique[0]!)
-      return buildInstruction(mode, full)
-    }
-    for (const candidate of unique) {
-      const instruction = buildInstruction(mode, candidate.block, {
-        stateOmitted: candidate.stateOmitted === true,
-        omittedState: candidate.omittedState,
-        keptState: candidate.keptState,
-      })
+    if (contextWindow !== undefined) {
       const estimated = this._estimateRequest(input, instruction)
-      if (estimated + maxTokens <= contextWindow) {
-        record(candidate)
-        return instruction
+      if (estimated + maxTokens > contextWindow) {
+        throw new LlmError(
+          `the summary request does not fit ${info.provider}/${info.id}: the replayed conversation plus maxTokens ${maxTokens} exceeds the ${contextWindow}-token context window; compact a smaller span, lower maxTokens, or choose a larger summary model`,
+          'BETTER_COMPACT_BUDGET' as BuiltinLlmFailureCode,
+        )
       }
     }
-    throw new LlmError(
-      `the summary request does not fit ${info.provider}/${info.id}: the replayed conversation plus maxTokens ${maxTokens} exceeds the ${contextWindow}-token context window; compact a smaller span, lower maxTokens, or choose a larger summary model`,
-      'BETTER_COMPACT_BUDGET' as BuiltinLlmFailureCode,
-    )
+    return instruction
   }
 
   /**
@@ -662,7 +594,7 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     const state = collectAuthoritativeState(this.ctx, agent)
     const instruction = this.mode === 'custom'
       ? this._customInstruction(input, state, info, maxTokens, agent.session.id, target, policy)
-      : this._chooseInstruction(input, state, info, maxTokens, agent.session.id)
+      : this._chooseInstruction(input, state, info, maxTokens)
     const finalMessage: RequestUserInput = deepFreeze({
       role: 'user',
       content: [{ type: 'text', text: instruction }],

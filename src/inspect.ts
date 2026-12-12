@@ -51,7 +51,6 @@ import { detectSummaryMode } from './prompts.ts'
 import {
   continuationOutcome,
   isSummaryActive,
-  lastBudgetFallback,
   lastCompactionFailure,
 } from './live.ts'
 import { INSPECT_PATH } from './shared/contract.ts'
@@ -696,12 +695,6 @@ export async function inspectPlugin(
   })
   const diagnostics = [...sections.diagnostics]
   if (measurementFailure !== undefined) diagnostics.push(measurementFailure)
-  const fallback = lastBudgetFallback(sessionId)
-  if (fallback !== null) {
-    diagnostics.push(
-      `the last enhanced summary omitted authoritative state to fit the model budget: ${fallback.omitted.join('; ')}`,
-    )
-  }
   if (engine.reason !== null) diagnostics.push(engine.reason)
 
   return {

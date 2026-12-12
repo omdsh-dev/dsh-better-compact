@@ -221,20 +221,15 @@ const textBlock = (text) => [{ type: 'text', text }]
 const goalTemplate = () =>
   [
     '# Goal checkpoint',
-    '## Current Goal and Unresolved Requests',
+    '## Goal & Requests',
     '- goal',
-    '## Constraints, Preferences, and Approved Boundaries',
-    '- constraints',
-    '## Decisions and Reasons',
-    '- decision',
-    '## Completed Work',
-    '- done',
-    '## In Progress',
-    '- wip',
-    '## Blocked, Pending, and Unverified',
-    '- unverified',
-    '## Key References',
-    '- ref',
+    '## Constraints & Decisions',
+    '- constraints and decisions',
+    '## Progress & Status',
+    '- [done/verified] done',
+    '- [in-progress] wip',
+    '## Files & Codebase Context',
+    '- [read] package.json — package manifest',
     '## Next Actions',
     '- next',
   ].join('\n')
@@ -243,26 +238,17 @@ const HANDOFF_SECRET = 'sk-abcdefghijklmnopqrstuvwx123456'
 const handoffTemplate = () =>
   [
     '# Session Handoff',
-    '## Objective and Unresolved Requests',
+    '## Goal & Requests',
     '- objective',
-    '## Current State',
-    '- state',
-    '## Constraints and Approved Boundaries',
-    '- constraints',
-    '## Decisions and Reasons',
-    '- decision',
-    '## Completed Work',
-    '- done',
-    '## In Progress',
-    '- wip',
-    '## Blocked, Pending, and Unverified',
-    '- unverified',
-    '## Key References',
-    '- ref',
+    '## Constraints & Decisions',
+    '- constraints and decisions',
+    '## Progress & Status',
+    '- [done/verified] done',
+    '- [in-progress] wip',
+    '## Files & Codebase Context',
+    '- [read] package.json — package manifest',
     '## Next Actions',
     '- next',
-    '## Suggested Skills',
-    '- suggestion only',
     '## Redaction Probe',
     `- leaked token: ${HANDOFF_SECRET}`,
   ].join('\n')
@@ -746,7 +732,7 @@ try {
 
   const instruction = llmState.compactionCalls.at(-1).messages.at(-1).content[0].text
   assert.match(instruction, /Verify goal-aware compaction/)
-  assert.match(instruction, /## Current Goal and Unresolved Requests/)
+  assert.match(instruction, /## Goal & Requests/)
   assert.equal(llmState.compactionCalls.at(-1).reasoningEffort, undefined)
   check('goal-state-in-summary-instruction')
 
@@ -1310,7 +1296,7 @@ try {
     .map((block) => block.text)
     .join('\n')
   assert.ok(replayedText.includes('# Session Handoff'), 'the embedded handoff survives file deletion')
-  assert.ok(replayedText.includes('## Suggested Skills'))
+  assert.ok(replayedText.includes('## Progress & Status'))
   check('replay-after-handoff-file-deleted')
 
   // Native mode: inherited summarizer, no enhanced request overrides.

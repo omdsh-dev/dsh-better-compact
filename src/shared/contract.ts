@@ -62,6 +62,7 @@ export const LOCALE_NAMESPACE = 'better-compact'
  */
 export const PROMPT_VARIABLES = Object.freeze([
   Object.freeze({ token: 'goal', label: '目标', hint: '当前目标 objective' }),
+  Object.freeze({ token: 'timeline', label: '时间线', hint: '当前 Timeline 任务树与未回复讨论' }),
   Object.freeze({ token: 'todos', label: '待办', hint: '当前待办列表' }),
   Object.freeze({ token: 'questions', label: '待答问题', hint: '仍等待用户回答的问题' }),
   Object.freeze({ token: 'jobs', label: '后台任务', hint: '运行中的后台任务' }),
@@ -226,10 +227,65 @@ export interface RunningChildSnapshot {
   readonly label?: string
 }
 
+/** Task status vocabulary reported by `@deepseek-ai/dsh-timeline`. */
+export type TimelineTaskStatus = 'pending' | 'active' | 'paused' | 'blocked' | 'done' | 'retired'
+
+/** Priority levels assigned on Timeline tasks. */
+export type TimelinePriority = 'P0' | 'P1' | 'P2' | 'P3'
+
+/** One non-retired task in the active Timeline tree. */
+export interface TimelineTaskSnapshot {
+  readonly id: string
+  readonly parent: string | null
+  readonly title: string
+  readonly status: TimelineTaskStatus
+  readonly done: readonly [number, number]
+  readonly priority: TimelinePriority | null
+  readonly note: string
+  readonly details: string
+}
+
+/** One-line summary of a Timeline tree (active or inactive). */
+export interface TimelineTreeSummary {
+  readonly id: string
+  readonly title: string
+  readonly description: string
+  readonly status: TimelineTaskStatus
+  readonly active: boolean
+  readonly total: number
+  readonly done: number
+  readonly unfinished: number
+  readonly paused: number
+  readonly blocked: number
+}
+
+/** One open user discussion or pause/resume control request in Timeline. */
+export interface TimelineAnnotationSnapshot {
+  readonly id: string
+  readonly targetKind: 'tree' | 'task' | 'report'
+  readonly targetTree?: string
+  readonly targetTask?: string
+  readonly targetReport?: string
+  readonly text: string
+  readonly requestedAction?: 'pause' | 'resume'
+}
+
+/** Read-only projection of `@deepseek-ai/dsh-timeline` for the session. */
+export interface TimelineSnapshot {
+  readonly activeTreeId: string | null
+  readonly activeTreeStatus: TimelineTaskStatus | null
+  readonly trees: readonly TimelineTreeSummary[]
+  readonly activeTasks: readonly TimelineTaskSnapshot[]
+  readonly openAnnotations: readonly TimelineAnnotationSnapshot[]
+  readonly hasPendingPause: boolean
+  readonly error: string | null
+}
+
 /** Authoritative live state injected into an enhanced summary. */
 export interface AuthoritativeState {
   readonly goal: GoalSnapshot | null
   readonly goalError?: string
+  readonly timeline: TimelineSnapshot | null
   readonly todos: readonly TodoSnapshot[]
   readonly questions: readonly PendingQuestion[]
   readonly jobs: readonly RunningJobSnapshot[]
@@ -239,8 +295,6 @@ export interface AuthoritativeState {
 /** Renderable authoritative-state block. */
 export interface StateBlock {
   readonly text: string
-  readonly trimmed: boolean
-  readonly omitted: readonly string[]
 }
 
 /** Which compaction engine actually serves a session. */

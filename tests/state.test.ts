@@ -42,7 +42,7 @@ function fakeAgent(
   }
 }
 
-test('collectAuthoritativeState reads goal, todos, questions, jobs and children without writes', () => {
+test('collectAuthoritativeState reads goal, timeline, todos, questions, jobs and children via getProjections without writes', () => {
   const agent = fakeAgent()
   const writes: unknown[] = []
   const ctx = fakeCtx({
@@ -60,17 +60,66 @@ test('collectAuthoritativeState reads goal, todos, questions, jobs and children 
       },
     },
     sessionProjections: {
-      snapshot: (session: unknown, keys: ReadonlySet<string>) => {
+      getProjections: (session: unknown, keys: ReadonlySet<string>) => {
         assert.equal(session, agent.session)
-        assert.deepEqual([...keys], ['todos', 'userQuestions'])
+        assert.deepEqual([...keys], ['todos', 'userQuestions', 'timeline'])
         return {
           values: {
             todos: [{ content: 'tests', status: 'in_progress' }],
             userQuestions: {
               active: [{ callId: 'c1', state: 'continued', questions: [{ id: 'q', question: 'ok?' }] }],
             },
+            timeline: {
+              activeTreeId: 'tree-1',
+              trees: [
+                {
+                  id: 'tree-1',
+                  title: 'Refactor',
+                  description: 'Main plan',
+                  tasks: [
+                    { id: 'grp-1', parent: null, title: 'Group', status: 'active', priority: 'P0', note: '', details: '' },
+                    { id: 't-1', parent: 'grp-1', title: 'Done task', status: 'done', done: [1, 1], priority: null, note: 'ok', details: '' },
+                    { id: 't-2', parent: 'grp-1', title: 'Active task', status: 'active', done: [1, 3], priority: 'P1', note: 'wip', details: 'more info' },
+                    { id: 't-old', parent: 'grp-1', title: 'Retired task', status: 'retired', done: [0, 1], priority: null, note: 'drop', details: '' },
+                  ],
+                },
+                {
+                  id: 'tree-2',
+                  title: 'Secondary',
+                  description: '',
+                  tasks: [
+                    { id: 's-1', parent: null, title: 'Later', status: 'pending', done: [0, 1], priority: null, note: '', details: '' },
+                  ],
+                },
+              ],
+              annotations: [
+                {
+                  id: 'ann-open',
+                  target: { kind: 'task', tree: 'tree-1', task: 't-2' },
+                  text: 'Please check edge case',
+                  reply: null,
+                },
+                {
+                  id: 'ann-replied',
+                  target: { kind: 'tree', tree: 'tree-1' },
+                  text: 'Already handled',
+                  reply: { text: 'Done', createdAt: 10 },
+                },
+                {
+                  id: 'ann-resolved-pause',
+                  target: { kind: 'tree', tree: 'tree-1' },
+                  text: 'Old pause',
+                  reply: null,
+                  control: { action: 'pause', outcome: { status: 'applied', at: 5 } },
+                },
+              ],
+              error: null,
+            },
           },
         }
+      },
+      snapshot: () => {
+        throw new Error('deprecated snapshot() must not be called')
       },
       stateOf: () => {
         throw new Error('deprecated projection reads are forbidden')
@@ -92,13 +141,48 @@ test('collectAuthoritativeState reads goal, todos, questions, jobs and children 
   assert.equal(state.questions[0]!.callId, 'c1')
   assert.deepEqual(state.jobs.map((job) => job.id), ['job-1'])
   assert.deepEqual(state.children, [])
+  assert.ok(state.timeline !== null)
+  assert.equal(state.timeline.activeTreeId, 'tree-1')
+  assert.equal(state.timeline.activeTreeStatus, 'active')
+  assert.equal(state.timeline.hasPendingPause, false)
+  assert.equal(state.timeline.trees.length, 2)
+  assert.deepEqual(state.timeline.trees[0], {
+    id: 'tree-1',
+    title: 'Refactor',
+    description: 'Main plan',
+    status: 'active',
+    active: true,
+    total: 2,
+    done: 1,
+    unfinished: 1,
+    paused: 0,
+    blocked: 0,
+  })
+  // Retired task is filtered; t-1 inherits P0 from grp-1; t-2 keeps explicit P1.
+  assert.deepEqual(
+    state.timeline.activeTasks.map((task) => [task.id, task.priority, task.status]),
+    [
+      ['grp-1', 'P0', 'active'],
+      ['t-1', 'P0', 'done'],
+      ['t-2', 'P1', 'active'],
+    ],
+  )
+  assert.deepEqual(state.timeline.openAnnotations, [
+    {
+      id: 'ann-open',
+      targetKind: 'task',
+      targetTree: 'tree-1',
+      targetTask: 't-2',
+      text: 'Please check edge case',
+    },
+  ])
   assert.deepEqual(writes, [])
 })
 
 test('collectAuthoritativeState degrades to empty/unknown without optional services', () => {
   const agent = fakeAgent()
   const state = collectAuthoritativeState(fakeCtx({}), agent)
-  assert.deepEqual(state, { goal: null, todos: [], questions: [], jobs: [], children: [] })
+  assert.deepEqual(state, { goal: null, timeline: null, todos: [], questions: [], jobs: [], children: [] })
   const broken = collectAuthoritativeState(
     fakeCtx({
       goals: {
@@ -116,7 +200,7 @@ test('collectAuthoritativeState degrades to empty/unknown without optional servi
 test('authoritative projection failure cannot masquerade as no pending work', () => {
   const ctx = fakeCtx({
     sessionProjections: {
-      snapshot: () => {
+      getProjections: () => {
         throw new Error('projection unavailable')
       },
     },
@@ -156,13 +240,43 @@ test('readRunningJobs filters by owner and live status', () => {
   assert.deepEqual(readRunningJobs(ctx, agent).map((job) => job.id), ['a', 'b'])
 })
 
-test('handoffContinuationBlockers allows an idle, quiet agent', () => {
+test('handoffContinuationBlockers allows an idle, quiet agent — including open Timeline discussion or single blocked task', () => {
   const agent = fakeAgent()
-  const ctx = fakeCtx({ agents: { list: () => [agent] } })
+  const ctx = fakeCtx({
+    agents: { list: () => [agent] },
+    sessionProjections: {
+      getProjections: () => ({
+        values: {
+          timeline: {
+            activeTreeId: 'tree-1',
+            trees: [
+              {
+                id: 'tree-1',
+                title: 'Active work',
+                tasks: [
+                  { id: 't-1', parent: null, title: 'Blocked leaf', status: 'blocked', done: [0, 1] },
+                  { id: 't-2', parent: null, title: 'Active leaf', status: 'active', done: [0, 1] },
+                ],
+              },
+            ],
+            annotations: [
+              {
+                id: 'ann-1',
+                target: { kind: 'tree', tree: 'tree-1' },
+                text: 'User left feedback for the agent to read',
+                reply: null,
+              },
+            ],
+            error: null,
+          },
+        },
+      }),
+    },
+  })
   assert.deepEqual(handoffContinuationBlockers(ctx, agent).blockers, [])
 })
 
-test('handoffContinuationBlockers refuses every documented unsafe state', () => {
+test('handoffContinuationBlockers refuses every documented unsafe state including Timeline pause states', () => {
   const base = fakeAgent()
   const cases: Array<{ name: string; agent: AgentView; services: Record<string, unknown>; expected: RegExp }> = [
     {
@@ -189,12 +303,69 @@ test('handoffContinuationBlockers refuses every documented unsafe state', () => 
       expected: /goal is paused/,
     },
     {
+      name: 'pending timeline pause request',
+      agent: base,
+      services: {
+        agents: { list: () => [] },
+        sessionProjections: {
+          getProjections: () => ({
+            values: {
+              timeline: {
+                activeTreeId: 'tree-1',
+                trees: [{ id: 'tree-1', title: 'Plan', tasks: [{ id: 't-1', parent: null, title: 'A', status: 'active' }] }],
+                annotations: [
+                  {
+                    id: 'ann-pause',
+                    target: { kind: 'tree', tree: 'tree-1' },
+                    text: 'Pause',
+                    reply: null,
+                    control: { action: 'pause', outcome: null },
+                  },
+                ],
+                error: null,
+              },
+            },
+          }),
+        },
+      },
+      expected: /Timeline pause request is pending/,
+    },
+    {
+      name: 'paused active timeline tree',
+      agent: base,
+      services: {
+        agents: { list: () => [] },
+        sessionProjections: {
+          getProjections: () => ({
+            values: {
+              timeline: {
+                activeTreeId: 'tree-1',
+                trees: [
+                  {
+                    id: 'tree-1',
+                    title: 'Paused plan',
+                    tasks: [
+                      { id: 't-1', parent: null, title: 'Done', status: 'done' },
+                      { id: 't-2', parent: null, title: 'Paused', status: 'paused' },
+                    ],
+                  },
+                ],
+                annotations: [],
+                error: null,
+              },
+            },
+          }),
+        },
+      },
+      expected: /active Timeline task tree is paused/,
+    },
+    {
       name: 'pending question',
       agent: base,
       services: {
         agents: { list: () => [] },
         sessionProjections: {
-          snapshot: () => ({
+          getProjections: () => ({
             values: {
               userQuestions: { active: [{ callId: 'c', state: 'open', questions: [] }] },
             },

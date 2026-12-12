@@ -14,7 +14,6 @@ import type { InspectCompanion, ModelInfoFace } from '../src/inspect.ts'
 import {
   markSummaryEnd,
   markSummaryStart,
-  recordBudgetFallback,
   recordCompactionFailure,
   recordContinuationOutcome,
   resetLiveRegistry,
@@ -78,20 +77,14 @@ function eventsOfSession(session: Session) {
 function goalText() {
   return [
     '# Checkpoint',
-    '## Current Goal and Unresolved Requests',
+    '## Goal & Requests',
     '- goal',
-    '## Constraints, Preferences, and Approved Boundaries',
+    '## Constraints & Decisions',
     '- c',
-    '## Decisions and Reasons',
-    '- d',
-    '## Completed Work',
-    '- done',
-    '## In Progress',
-    '- wip',
-    '## Blocked, Pending, and Unverified',
-    '- blocked',
-    '## Key References',
-    '- ref',
+    '## Progress & Status',
+    '- [done/verified] done',
+    '## Files & Codebase Context',
+    '- [read] src/index.ts — entry point',
     '## Next Actions',
     '- next',
   ].join('\n')
@@ -666,21 +659,6 @@ test('inspect reports token-meter failure as unavailable plus a diagnostic', asy
   assert.equal(payload.preview, null)
   assert.ok(payload.diagnostics.some((entry) => /token measurement is unavailable/.test(entry)))
   assert.ok(payload.diagnostics.some((entry) => /meter replay failed/.test(entry)))
-})
-
-test('inspect exposes the last summary budget omission as a diagnostic', async () => {
-  resetLiveRegistry()
-  recordBudgetFallback('session-1', ['todos', 'pending questions'])
-  const ctx = {
-    get: (name: string) => {
-      if (name === 'agents') return { get: () => ({ id: 'session-1', session: fakeSession([]) }) }
-      return undefined
-    },
-  }
-  const payload = await inspectPlugin(ctx, companionFor(normalized()), 'session-1')
-  assert.ok(
-    payload.diagnostics.some((entry) => /omitted authoritative state .*todos; pending questions/.test(entry)),
-  )
 })
 
 test('inspect exposes the latest handoff continuation decision', async () => {

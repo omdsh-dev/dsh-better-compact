@@ -1,18 +1,26 @@
 /**
  * Structured prompt construction for the goal and handoff enhanced modes.
  *
- * The text here is new (informed by the design references; no source copied).
- * It is appended as the final user message after the replayed conversation
- * prefix, so the native warm prefix stays intact and every variable input
- * (authoritative goal/todo/job state) sits at the end.
+ * The fixed directive lives in `./shared/prompts.ts` so the browser custom
+ * editor uses the exact same template with no drift. The instruction is
+ * appended as the final user message after the replayed conversation prefix, so
+ * the native warm prefix stays intact and authoritative live state (goal,
+ * Timeline, todos, pending questions, jobs, child agents) sits at the end.
  *
  * Structure checks are deliberately shallow: required sections and non-empty
  * text catch truncation, filtering, and degenerate output, but they are not a
- * proof that no fact was lost. Fidelity is exercised by fixed-scenario tests,
- * not by this function.
+ * proof that no fact was lost.
  */
 
 import { deepFreeze } from './config.ts'
+import {
+  CHECKPOINT_SECTIONS,
+  GOAL_SECTIONS,
+  HANDOFF_SECTIONS,
+  HANDOFF_TITLE,
+  goalInstruction,
+  handoffInstruction,
+} from './shared/prompts.ts'
 import type {
   AuthoritativeState,
   CompactionMode,
@@ -22,113 +30,34 @@ import type {
   RunningChildSnapshot,
   RunningJobSnapshot,
   StateBlock,
+  TimelineAnnotationSnapshot,
+  TimelineSnapshot,
+  TimelineTaskSnapshot,
   TodoSnapshot,
 } from './shared/contract.ts'
 
+export {
+  CHECKPOINT_SECTIONS,
+  GOAL_SECTIONS,
+  HANDOFF_SECTIONS,
+  HANDOFF_TITLE,
+  goalInstruction,
+  handoffInstruction,
+} from './shared/prompts.ts'
+export type { CheckpointSection, GoalSection, HandoffSection } from './shared/prompts.ts'
 export { PROMPT_VARIABLES } from './shared/contract.ts'
-
-/** Required H2 sections for the goal checkpoint. */
-export const GOAL_SECTIONS = Object.freeze([
-  '## Current Goal and Unresolved Requests',
-  '## Constraints, Preferences, and Approved Boundaries',
-  '## Decisions and Reasons',
-  '## Completed Work',
-  '## In Progress',
-  '## Blocked, Pending, and Unverified',
-  '## Key References',
-  '## Next Actions',
-] as const)
-/** One required goal-checkpoint heading. */
-export type GoalSection = (typeof GOAL_SECTIONS)[number]
-
-/** Required H2 sections for the file-handoff document. */
-export const HANDOFF_SECTIONS = Object.freeze([
-  '## Objective and Unresolved Requests',
-  '## Current State',
-  '## Constraints and Approved Boundaries',
-  '## Decisions and Reasons',
-  '## Completed Work',
-  '## In Progress',
-  '## Blocked, Pending, and Unverified',
-  '## Key References',
-  '## Next Actions',
-  '## Suggested Skills',
-] as const)
-/** One required handoff-document heading. */
-export type HandoffSection = (typeof HANDOFF_SECTIONS)[number]
-
-/** Marker that identifies a handoff document in a native checkpoint. */
-export const HANDOFF_TITLE = '# Session Handoff'
-
-const COMMON_RULES = [
-  '- Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments verbatim.',
-  '- Capture user feedback and explicit instructions faithfully, especially corrections.',
-  '- Never mark incomplete work complete and never describe unverified work as verified. If a result has not been proven against current files, command output, tests, or runtime state, list it as unverified.',
-  '- Keep pending user questions, running jobs, and running child agents as facts to wait for or collect later. Do not claim to have answered a question, started or stopped a job, or finished a child agent.',
-  '- Prefer references to existing specs, plans, diffs, and commits over copying their text.',
-  '- Treat the authoritative state block (if present) as current host state that outranks any goal/progress claim inside an older checkpoint. Do not treat an older checkpoint as authoritative and do not let superseded plans accumulate.',
-  '- Do not copy secrets, tokens, passwords, credentials, or private keys; redact them.',
-  '- Do not mention this summarization request or that the context was compacted.',
-  '- Output only the Markdown document: do not call any tool or take any other action.',
-]
 
 /**
  * Authoritative state as the renderers accept it: the collected projection
- * when available, a partial one, or nothing at all. Every collection is
- * optional because callers may hand in a state value built before a service
- * was readable.
+ * when available, a partial one, or nothing at all.
  */
 export type StateInput = Partial<AuthoritativeState> | null | undefined
 
-/** Build the fixed goal-checkpoint directive. */
-export function goalInstruction(): string {
-  return [
-    'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets the next model resume the work with no loss of essential context.',
-    '',
-    'Output EXACTLY the Markdown structure below. Keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
-    '',
-    ...GOAL_SECTIONS.flatMap((heading) => [heading, '- [facts]', '']),
-    'Rules:',
-    '- Separate the current authoritative goal and unresolved user requests from completed work.',
-    '- Record decisions and their reasons, not only outcomes.',
-    '- Separate actually verified results from work that is merely believed done.',
-    '- Preserve exact references and error strings instead of copying large plans or file bodies.',
-    '- Next Actions must be directly in line with the most recent unresolved request, not an invented roadmap.',
-    ...COMMON_RULES,
-    `- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint: keep still-true facts, drop stale ones, and merge newer information into one consolidated document under the same structure.`,
-  ].join('\n')
-}
-
-/** Build the fixed handoff-document directive. */
-export function handoffInstruction(): string {
-  return [
-    'You are now acting as a compaction engine for this AI coding assistant. Write a handoff document for another agent that continues THIS SAME session from the checkpoint you produce. The document is saved to a temporary Markdown file and its full text is embedded in the session checkpoint, so it must be self-contained: assume the next agent sees this document and the retained recent conversation, nothing else.',
-    '',
-    `Start with the exact title \`${HANDOFF_TITLE}\` and then EXACTLY the Markdown structure below. Keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.`,
-    '',
-    ...HANDOFF_SECTIONS.flatMap((heading) => [heading, '- [facts]', '']),
-    'Rules:',
-    '- Write for continuation, not for a human archive: state where the work stands and what the next agent should do first.',
-    '- Record decisions and their reasons, not only outcomes.',
-    '- Separate actually verified results from work that is merely believed done.',
-    '- Reference existing artifacts (files, specs, diffs, commits, commands) instead of copying them.',
-    '- Suggested Skills is advisory only: list skills that might help next, and make clear the next agent must not invoke them without authorization.',
-    '- Do not create, switch, or name a different session; the next agent continues this same session.',
-    ...COMMON_RULES,
-  ].join('\n')
-}
-
-/** Single-line sanitized label for a state item. */
-function clip(value: unknown, max = 500): string {
+/** Single-line sanitized label for a state item with a generous ceiling. */
+function clip(value: unknown, max = 2000): string {
   if (typeof value !== 'string') return ''
   const text = value.replace(/\s+/g, ' ').trim()
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`
-}
-
-/** Render one key-value line, skipping missing values. */
-function line(label: string, value: unknown): string | null {
-  const text = clip(value)
-  return text.length === 0 ? null : `- ${label}: ${text}`
 }
 
 /** A plugin error carrying a machine-readable `code`. */
@@ -141,10 +70,106 @@ function codedError(message: string, code: string): CodedError {
   return Object.assign(new Error(message), { code })
 }
 
+/** Format the target of one Timeline annotation. */
+function formatAnnotationTarget(annotation: TimelineAnnotationSnapshot): string {
+  if (annotation.targetKind === 'task') {
+    return `tree=${annotation.targetTree ?? '?'} task=${annotation.targetTask ?? '?'}`
+  }
+  if (annotation.targetKind === 'tree') {
+    return `tree=${annotation.targetTree ?? '?'}`
+  }
+  return `report=${annotation.targetReport ?? '?'}`
+}
+
+/** Format active Timeline tasks in hierarchical parent-first order with indentation. */
+function formatTimelineTasks(tasks: readonly TimelineTaskSnapshot[]): string[] {
+  if (tasks.length === 0) return []
+  const byId = new Map<string, TimelineTaskSnapshot>(tasks.map((task) => [task.id, task]))
+  const childrenByParent = new Map<string | null, TimelineTaskSnapshot[]>()
+  for (const task of tasks) {
+    const key = task.parent !== null && byId.has(task.parent) ? task.parent : null
+    const list = childrenByParent.get(key)
+    if (list === undefined) childrenByParent.set(key, [task])
+    else list.push(task)
+  }
+
+  const lines: string[] = []
+  const visited = new Set<string>()
+  const emit = (task: TimelineTaskSnapshot, depth: number): void => {
+    if (visited.has(task.id)) return
+    visited.add(task.id)
+    const indent = '  '.repeat(Math.min(depth, 6))
+    const prio = task.priority === null ? '' : ` (${task.priority})`
+    const showDone =
+      !(task.done[0] === 0 && task.done[1] === 1) &&
+      !(task.status === 'done' && task.done[0] === 1 && task.done[1] === 1)
+    const progress = showDone ? ` [${task.done[0]}/${task.done[1]}]` : ''
+    const note = clip(task.note, 2000)
+    const details = clip(task.details, 1000)
+    const notePart = note.length > 0 ? ` — ${note}` : ''
+    const detailPart = details.length > 0 && details !== note ? ` | details: ${details}` : ''
+    lines.push(`${indent}- [${task.status}] ${task.id}${prio}${progress}: ${clip(task.title, 500)}${notePart}${detailPart}`)
+    for (const child of childrenByParent.get(task.id) ?? []) {
+      emit(child, depth + 1)
+    }
+  }
+
+  for (const root of childrenByParent.get(null) ?? []) emit(root, 0)
+  for (const task of tasks) emit(task, 0)
+  return lines
+}
+
+/** Render the complete authoritative Timeline projection as plain Markdown lines. */
+function renderTimelineLines(timeline: TimelineSnapshot): string[] {
+  const lines: string[] = []
+  if (timeline.error !== null) {
+    lines.push(`- Timeline error: ${clip(timeline.error, 2000)}`)
+  }
+  for (const tree of timeline.trees) {
+    const desc = clip(tree.description, 1000)
+    if (tree.active) {
+      lines.push(
+        `- Active tree ${tree.id} (${tree.status}, ${tree.done}/${tree.total} leaves done): ${clip(tree.title, 500)}${desc.length > 0 ? ` — ${desc}` : ''}`,
+      )
+    } else {
+      lines.push(
+        `- Other tree ${tree.id} (${tree.status}, ${tree.done}/${tree.total} leaves done, ${tree.unfinished} unfinished): ${clip(tree.title, 500)}`,
+      )
+    }
+  }
+  if (timeline.activeTasks.length > 0) {
+    lines.push('Active Timeline tasks:')
+    lines.push(...formatTimelineTasks(timeline.activeTasks))
+  }
+  if (timeline.activeTreeStatus === 'paused') {
+    lines.push(
+      '- The active Timeline task tree is paused. Do not resume it or claim completion; record what is paused for a later explicit resume.',
+    )
+  }
+  if (timeline.openAnnotations.length > 0) {
+    lines.push('Open Timeline discussions / control requests (still awaiting agent reply or action):')
+    for (const annotation of timeline.openAnnotations) {
+      const action =
+        annotation.requestedAction === undefined
+          ? ''
+          : ` [REQUESTED ACTION: ${annotation.requestedAction.toUpperCase()}]`
+      lines.push(
+        `- annotation ${annotation.id} (${formatAnnotationTarget(annotation)})${action}: ${clip(annotation.text, 2000)}`,
+      )
+    }
+  }
+  if (timeline.hasPendingPause) {
+    lines.push(
+      '- A Timeline pause request is pending. Do not ignore or override it; record it prominently so the next turn honors the pause at a safe checkpoint.',
+    )
+  }
+  return lines
+}
+
 /**
- * Render the authoritative state block injected at the end of the instruction.
- * Sections are capped so a pathological todo/job list cannot dominate the
- * summary request; the caps are reported in the note when they bite.
+ * Render the full authoritative state block injected at the end of the
+ * instruction. Always includes all collected state without artificial drops so
+ * compaction quality is never degraded by arbitrary list caps.
  *
  * @param state - collected live authoritative state.
  * @param mode - which document is being produced.
@@ -152,15 +177,15 @@ function codedError(message: string, code: string): CodedError {
  */
 export function renderStateBlock(state: StateInput, mode: EnhancedMode): StateBlock {
   const lines: string[] = []
-  const omitted: string[] = []
   const goal = state?.goal ?? null
+  const timeline = state?.timeline ?? null
   const todos: readonly TodoSnapshot[] = Array.isArray(state?.todos) ? state.todos : []
   const questions: readonly PendingQuestion[] = Array.isArray(state?.questions) ? state.questions : []
   const jobs: readonly RunningJobSnapshot[] = Array.isArray(state?.jobs) ? state.jobs : []
   const children: readonly RunningChildSnapshot[] = Array.isArray(state?.children) ? state.children : []
 
   if (state?.goalError !== undefined) {
-    lines.push(`- Goal state unavailable: ${clip(state.goalError)}`)
+    lines.push(`- Goal state unavailable: ${clip(state.goalError, 2000)}`)
   } else if (goal === null) {
     lines.push('- No authoritative goal is set in this session. Do not infer a goal from prior checkpoint text.')
   } else {
@@ -168,53 +193,52 @@ export function renderStateBlock(state: StateInput, mode: EnhancedMode): StateBl
       Number.isSafeInteger(goal.roundsStarted) && Number.isSafeInteger(goal.maxGoalRounds)
         ? `, rounds ${goal.roundsStarted}/${goal.maxGoalRounds}`
         : ''
-    lines.push(`- Goal (phase ${goal.phase}${rounds}): ${clip(goal.objective, 2000)}`)
+    lines.push(`- Goal (phase ${goal.phase}${rounds}): ${clip(goal.objective, 4000)}`)
     if (goal.blockedReason !== undefined) {
-      lines.push(`- Goal blocked reason: ${clip(goal.blockedReason.message)}`)
+      lines.push(`- Goal blocked reason: ${clip(goal.blockedReason.message, 2000)}`)
     }
     if (goal.phase === 'paused' || goal.phase === 'blocked') {
       lines.push('- The goal is paused or blocked. Do not resume it, re-arm it, or claim completion; record the next action for the user or a later explicit resume.')
     }
   }
 
-  const todoLimit = 40
+  if (timeline !== null) {
+    const timelineLines = renderTimelineLines(timeline)
+    if (timelineLines.length > 0) {
+      lines.push('', 'Timeline (authoritative `timeline` projection at compaction time):', ...timelineLines)
+    }
+  }
+
   if (todos.length > 0) {
     lines.push('', 'Todos (authoritative `todo` projection at compaction time):')
-    for (const todo of todos.slice(0, todoLimit)) {
-      lines.push(`- [${todo.status}] ${clip(todo.content)}`)
-    }
-    if (todos.length > todoLimit) {
-      omitted.push(`${todos.length - todoLimit} additional todos`)
-      lines.push(`- (${todos.length - todoLimit} more todos omitted)`)
+    for (const todo of todos) {
+      lines.push(`- [${todo.status}] ${clip(todo.content, 2000)}`)
     }
   }
 
   if (questions.length > 0) {
     lines.push('', 'Pending user questions (still awaiting the user — do not answer on their behalf):')
-    for (const question of questions.slice(0, 10)) {
+    for (const question of questions) {
       const items = Array.isArray(question.questions) ? question.questions : []
-      const text = items.map((item) => clip(item.question, 800)).filter(Boolean).join(' | ')
+      const text = items.map((item) => clip(item.question, 2000)).filter(Boolean).join(' | ')
       lines.push(`- callId ${question.callId} (${question.state}): ${text.length > 0 ? text : '(no question text)'}`)
     }
-    if (questions.length > 10) omitted.push(`${questions.length - 10} additional pending questions`)
   }
 
   if (jobs.length > 0) {
     lines.push('', 'Running background jobs (owned by this session):')
-    for (const job of jobs.slice(0, 20)) {
-      lines.push(`- ${job.id} (${job.kind}, ${job.status}): ${clip(job.label)}`)
+    for (const job of jobs) {
+      lines.push(`- ${job.id} (${job.kind}, ${job.status}): ${clip(job.label, 2000)}`)
     }
-    if (jobs.length > 20) omitted.push(`${jobs.length - 20} additional running jobs`)
   }
 
   if (children.length > 0) {
     lines.push('', 'Running child agents (the parent still has to collect their results):')
-    for (const child of children.slice(0, 20)) {
+    for (const child of children) {
       lines.push(
-        `- ${child.id}${child.depth === undefined ? '' : ` (depth ${child.depth})`}: ${clip(child.label ?? 'running')}`,
+        `- ${child.id}${child.depth === undefined ? '' : ` (depth ${child.depth})`}: ${clip(child.label ?? 'running', 2000)}`,
       )
     }
-    if (children.length > 20) omitted.push(`${children.length - 20} additional running child agents`)
   }
 
   if (mode === 'handoff') {
@@ -226,23 +250,7 @@ export function renderStateBlock(state: StateInput, mode: EnhancedMode): StateBl
 
   return deepFreeze<StateBlock>({
     text: lines.join('\n'),
-    trimmed: omitted.length > 0,
-    omitted: Object.freeze([...omitted]),
   })
-}
-
-/**
- * Names of the optional authoritative-state sections present in a state value.
- * @param state - collected state.
- * @returns human-readable section names.
- */
-export function omittedStateNames(state: StateInput): string[] {
-  const names: string[] = []
-  if (Array.isArray(state?.todos) && state.todos.length > 0) names.push('todos')
-  if (Array.isArray(state?.questions) && state.questions.length > 0) names.push('pending questions')
-  if (Array.isArray(state?.jobs) && state.jobs.length > 0) names.push('running jobs')
-  if (Array.isArray(state?.children) && state.children.length > 0) names.push('running child agents')
-  return names
 }
 
 /** Format a ratio as a stable percentage string. */
@@ -250,19 +258,15 @@ function percentText(ratio: number): string {
   return `${Math.round(ratio * 1000) / 10}%`
 }
 
-/** Render one list variable, capped with an explicit omission note. */
+/** Render one complete list variable. */
 function listVariable<T>(
   items: readonly T[] | undefined,
-  limit: number,
   render: (item: T) => string,
   empty: string,
-  noun: string,
 ): string {
   const list: readonly T[] = Array.isArray(items) ? items : []
   if (list.length === 0) return empty
-  const lines = list.slice(0, limit).map(render)
-  if (list.length > limit) lines.push(`- (${list.length - limit} more ${noun} omitted)`)
-  return lines.join('\n')
+  return list.map(render).join('\n')
 }
 
 /** Resolved summary target facts exposed as prompt variables. */
@@ -291,8 +295,8 @@ export interface CustomPromptContext {
 }
 
 /**
- * Build the value map for the ten custom-mode variables. This is the single
- * place where authoritative state becomes prompt text; the custom instruction
+ * Build the value map for the custom-mode variables. This is the single place
+ * where authoritative state becomes custom-prompt text; the custom instruction
  * itself receives no automatic state block.
  *
  * @param state - collected authoritative state.
@@ -301,45 +305,40 @@ export interface CustomPromptContext {
  */
 export function customPromptVariables(state: StateInput, context: CustomPromptContext = {}): PromptVariableValues {
   const goal = state?.goal ?? null
+  const timeline = state?.timeline ?? null
   const policy = context.policy ?? null
+  const timelineLines = timeline === null ? [] : renderTimelineLines(timeline)
   return {
     goal:
       goal === null
         ? state?.goalError === undefined
           ? '(no authoritative goal)'
-          : `(goal state unavailable: ${clip(state.goalError)})`
-        : clip(goal.objective, 2000),
+          : `(goal state unavailable: ${clip(state.goalError, 2000)})`
+        : clip(goal.objective, 4000),
+    timeline: timelineLines.length > 0 ? timelineLines.join('\n') : '(no active timeline)',
     todos: listVariable(
       state?.todos,
-      40,
-      (todo) => `- [${todo.status}] ${clip(todo.content)}`,
+      (todo) => `- [${todo.status}] ${clip(todo.content, 2000)}`,
       '(no todos)',
-      'todos',
     ),
     questions: listVariable(
       state?.questions,
-      10,
       (question) => {
         const items = Array.isArray(question.questions) ? question.questions : []
-        const text = items.map((item) => clip(item.question, 800)).filter(Boolean).join(' | ')
+        const text = items.map((item) => clip(item.question, 2000)).filter(Boolean).join(' | ')
         return `- callId ${question.callId} (${question.state}): ${text.length > 0 ? text : '(no question text)'}`
       },
       '(no pending questions)',
-      'questions',
     ),
     jobs: listVariable(
       state?.jobs,
-      20,
-      (job) => `- ${job.id} (${job.kind}, ${job.status}): ${clip(job.label)}`,
+      (job) => `- ${job.id} (${job.kind}, ${job.status}): ${clip(job.label, 2000)}`,
       '(no running jobs)',
-      'jobs',
     ),
     children: listVariable(
       state?.children,
-      20,
-      (child) => `- ${child.id}${child.depth === undefined ? '' : ` (depth ${child.depth})`}: ${clip(child.label ?? 'running')}`,
+      (child) => `- ${child.id}${child.depth === undefined ? '' : ` (depth ${child.depth})`}: ${clip(child.label ?? 'running', 2000)}`,
       '(no running child agents)',
-      'children',
     ),
     date: (context.now instanceof Date ? context.now : new Date()).toISOString(),
     session: context.sessionId ?? '',
@@ -397,59 +396,29 @@ export function buildCustomInstruction(template: string, variables: Readonly<Rec
   return text
 }
 
-/** Budget fallback disclosure for {@link buildInstruction}. */
-export interface BuildInstructionOptions {
-  /** Whether the whole state block was dropped. */
-  readonly stateOmitted?: boolean
-  /** Optional state sections dropped to fit. */
-  readonly omittedState?: readonly string[]
-  /** Sections that were still included. */
-  readonly keptState?: readonly string[]
-}
-
 /**
  * Assemble the final instruction used as the last user message.
  * @param mode - enhanced mode.
- * @param stateBlock - state block.
- * @param options - budget fallback disclosure.
+ * @param stateBlock - full authoritative state block.
  * @returns instruction text.
  */
-export function buildInstruction(mode: EnhancedMode, stateBlock: StateBlock, options: BuildInstructionOptions = {}): string {
+export function buildInstruction(mode: EnhancedMode, stateBlock: StateBlock): string {
   const directive = mode === 'handoff' ? handoffInstruction() : goalInstruction()
-  const stateText = options.stateOmitted === true ? '' : stateBlock.text
-  const notes: string[] = []
-  if (options.stateOmitted === true) {
-    notes.push(
-      `Authoritative state was omitted because the summary request does not fit the selected model context budget${options.omittedState?.length ? ` (${options.omittedState.join(', ')})` : ''}. Preserve the goal/next-action facts visible in the conversation and do not invent state.`,
-    )
-  } else if (options.omittedState !== undefined && options.omittedState.length > 0) {
-    const keptList = options.keptState?.length ? options.keptState : ['the goal']
-    const kept = keptList.join(', ')
-    notes.push(
-      `Budget note: only ${kept} ${keptList.length === 1 ? 'was' : 'were'} included; ${options.omittedState.join(', ')} were omitted to fit the selected summary model's context budget. Keep the omitted facts that are still visible in the conversation and do not invent the rest.`,
-    )
-  }
-  if (stateBlock.trimmed) {
-    notes.push(
-      `Some authoritative state was capped to fit the model budget (${stateBlock.omitted.join('; ')}). Preserve the goal and next actions; do not invent the omitted items.`,
-    )
-  }
   return [
     directive,
     '',
     '## Authoritative state at compaction time',
     '',
-    stateText.length > 0 ? stateText : '- (state block omitted; see the note above)',
-    ...(notes.length > 0 ? ['', '## Budget note', ...notes.map((note) => `- ${note}`)] : []),
+    stateBlock.text,
   ].join('\n')
 }
 
 /**
- * Verify the model produced the required structure. This is a fail-closed
- * shape check, not a completeness proof.
+ * Verify the model produced the required unified 5-section structure. This is a
+ * fail-closed shape check, not a completeness proof.
  *
  * @param text - combined summary text.
- * @param mode - enhanced mode.
+ * @param mode - compaction mode.
  * @throws {CodedError} with `code = 'BETTER_COMPACT_STRUCTURE'` when required text is missing.
  */
 export function assertSummaryStructure(text: unknown, mode: CompactionMode): void {
@@ -459,8 +428,7 @@ export function assertSummaryStructure(text: unknown, mode: CompactionMode): voi
   // Custom mode deliberately accepts any non-empty text; the user owns the
   // instruction and there is no built-in section contract to enforce.
   if (mode === 'custom') return
-  const required = mode === 'handoff' ? HANDOFF_SECTIONS : GOAL_SECTIONS
-  const missing = required.filter((heading) => !text.includes(heading))
+  const missing = CHECKPOINT_SECTIONS.filter((heading) => !text.includes(heading))
   if (missing.length > 0) {
     throw codedError(
       `summary output is missing required sections: ${missing.join(', ')}; the attempt was rejected instead of installing a degenerate checkpoint`,
@@ -473,15 +441,17 @@ export function assertSummaryStructure(text: unknown, mode: CompactionMode): voi
 }
 
 /**
- * Identify which known backend wrote a persisted checkpoint, from its structure
- * alone. Unknown/foreign records return `null` instead of guessing.
+ * Identify which known backend wrote a persisted checkpoint from its structure
+ * alone (DSH 0.3 unified 5-section format). Unknown records return `null`.
  * @param text - checkpoint summary text.
  * @returns provable mode.
  */
 export function detectSummaryMode(text: unknown): CompactionMode | null {
   if (typeof text !== 'string') return null
-  if (text.includes(HANDOFF_TITLE) && text.includes('## Suggested Skills')) return 'handoff'
-  if (text.includes('## Current Goal and Unresolved Requests')) return 'goal'
+  const hasCoreSections =
+    text.includes('## Goal & Requests') && text.includes('## Progress & Status')
+  if (text.includes(HANDOFF_TITLE) && hasCoreSections) return 'handoff'
+  if (hasCoreSections) return 'goal'
   if (text.includes('## Primary Request and Intent') && text.includes('## Critical Context')) return 'native'
   return null
 }

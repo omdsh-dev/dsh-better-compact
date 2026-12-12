@@ -71,21 +71,12 @@ export interface ContinuationOutcomeInput {
   readonly at?: number
 }
 
-/** Authoritative state omitted from the most recent enhanced summary. */
-export interface BudgetFallback {
-  readonly omitted: readonly string[]
-  /** When the omission was observed (epoch milliseconds). */
-  readonly at: number
-}
-
 /** Live attempts keyed by session id. */
 const activeSummaries = new Map<string, ActiveSummary>()
 /** Last classified failure keyed by session id. */
 const lastFailures = new Map<string, CompactionFailure>()
 /** Manual continuation decisions keyed by session id. */
 const continuationOutcomes = new Map<string, ContinuationOutcome>()
-/** Summary-budget omissions keyed by session id. */
-const budgetFallbacks = new Map<string, BudgetFallback>()
 
 /**
  * Read the compaction id of one bracket record.
@@ -190,26 +181,9 @@ export function continuationOutcome(sessionId: string): ContinuationOutcome | nu
   return continuationOutcomes.get(sessionId) ?? null
 }
 
-/** Record authoritative state omitted from the most recent enhanced summary. */
-export function recordBudgetFallback(sessionId: string, omitted: readonly string[]): void {
-  budgetFallbacks.set(
-    sessionId,
-    Object.freeze({
-      omitted: Object.freeze([...omitted]),
-      at: Date.now(),
-    }),
-  )
-}
-
-/** Read the latest summary-budget omission for one session. */
-export function lastBudgetFallback(sessionId: string): BudgetFallback | null {
-  return budgetFallbacks.get(sessionId) ?? null
-}
-
 /** Test-only reset; keeps unit tests independent. */
 export function resetLiveRegistry(): void {
   activeSummaries.clear()
   lastFailures.clear()
   continuationOutcomes.clear()
-  budgetFallbacks.clear()
 }

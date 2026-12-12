@@ -3,8 +3,9 @@
  * handoff continuation guard.
  *
  * Optional services may be absent. A registered projection read must succeed:
- * treating an unreadable pending question as empty could wrongly auto-continue.
- * The plugin never mutates goals, todos, questions, jobs, or child agents.
+ * treating an unreadable pending question or Timeline pause request as empty
+ * could wrongly auto-continue. The plugin never mutates goals, timelines,
+ * todos, questions, jobs, or child agents.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -15,6 +16,8 @@ import type {
   GoalsService,
   JobsService,
   SessionProjectionsService,
+  TimelineWireTask,
+  TimelineWireView,
 } from './shared/services.ts'
 import type {
   AuthoritativeState,
@@ -22,13 +25,17 @@ import type {
   PendingQuestion,
   RunningChildSnapshot,
   RunningJobSnapshot,
+  TimelineAnnotationSnapshot,
+  TimelinePriority,
+  TimelineSnapshot,
+  TimelineTaskSnapshot,
+  TimelineTaskStatus,
+  TimelineTreeSummary,
   TodoSnapshot,
 } from './shared/contract.ts'
 
 /** The projection values one authoritative-state cut reads. */
-export type AuthoritativeProjectionValues = Awaited<
-  ReturnType<SessionProjectionsService['snapshot']>
->['values']
+export type AuthoritativeProjectionValues = ReturnType<SessionProjectionsService['getProjections']>['values']
 
 /** One question inside a pending group. */
 type PendingQuestionItem = PendingQuestion['questions'][number]
@@ -44,6 +51,205 @@ export interface GoalReadResult {
 export interface ContinuationGuard {
   readonly blockers: string[]
   readonly state: AuthoritativeState
+}
+
+const VALID_TIMELINE_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'active',
+  'paused',
+  'blocked',
+  'done',
+  'retired',
+])
+
+const VALID_TIMELINE_PRIORITIES: ReadonlySet<string> = new Set(['P0', 'P1', 'P2', 'P3'])
+
+function normalizeTimelineStatus(value: unknown): TimelineTaskStatus {
+  return typeof value === 'string' && VALID_TIMELINE_STATUSES.has(value)
+    ? (value as TimelineTaskStatus)
+    : 'pending'
+}
+
+function normalizeTimelinePriority(value: unknown): TimelinePriority | null {
+  return typeof value === 'string' && VALID_TIMELINE_PRIORITIES.has(value)
+    ? (value as TimelinePriority)
+    : null
+}
+
+function normalizeDonePair(value: unknown, status: TimelineTaskStatus): readonly [number, number] {
+  if (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === 'number' &&
+    typeof value[1] === 'number' &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1]) &&
+    value[1] > 0
+  ) {
+    return [value[0], value[1]]
+  }
+  return status === 'done' ? [1, 1] : [0, 1]
+}
+
+/**
+ * Compute effective priorities (explicit child priority overrides inherited parent priority),
+ * matching `@deepseek-ai/dsh-timeline/src/tasks.ts`.
+ */
+function resolveEffectivePriorities(tasks: readonly TimelineWireTask[]): ReadonlyMap<string, TimelinePriority | null> {
+  const byId = new Map<string, TimelineWireTask>(tasks.map((task) => [task.id, task]))
+  const resolved = new Map<string, TimelinePriority | null>()
+  const visiting = new Set<string>()
+  const visit = (task: TimelineWireTask): TimelinePriority | null => {
+    if (resolved.has(task.id)) return resolved.get(task.id) ?? null
+    if (visiting.has(task.id)) return null
+    visiting.add(task.id)
+    const own = normalizeTimelinePriority(task.priority)
+    const parent = task.parent === null ? undefined : byId.get(task.parent)
+    const priority = own ?? (parent === undefined ? null : visit(parent))
+    visiting.delete(task.id)
+    resolved.set(task.id, priority)
+    return priority
+  }
+  for (const task of tasks) visit(task)
+  return resolved
+}
+
+/**
+ * Derive aggregate status for a tree or group using the same precedence as
+ * `@deepseek-ai/dsh-timeline`'s `measureAll`: done > active > blocked > paused > pending.
+ */
+function deriveTreeStatus(tasks: readonly TimelineTaskSnapshot[]): TimelineTaskStatus {
+  if (tasks.length === 0) return 'pending'
+  const byParent = new Map<string | null, TimelineTaskSnapshot[]>()
+  for (const task of tasks) {
+    const siblings = byParent.get(task.parent)
+    if (siblings === undefined) byParent.set(task.parent, [task])
+    else siblings.push(task)
+  }
+  const visiting = new Set<string>()
+  const combine = (states: readonly TimelineTaskStatus[]): TimelineTaskStatus => {
+    if (states.length === 0) return 'pending'
+    if (states.every((status) => status === 'done')) return 'done'
+    if (states.includes('active')) return 'active'
+    if (states.includes('blocked')) return 'blocked'
+    if (states.includes('paused')) return 'paused'
+    return 'pending'
+  }
+  const visit = (parentId: string | null): TimelineTaskStatus => {
+    const children = byParent.get(parentId)
+    if (children === undefined || children.length === 0) return 'pending'
+    const states = children.map((child) => {
+      if (visiting.has(child.id)) return child.status
+      const grandChildren = byParent.get(child.id)
+      if (grandChildren === undefined || grandChildren.length === 0) return child.status
+      visiting.add(child.id)
+      const derived = visit(child.id)
+      visiting.delete(child.id)
+      return derived
+    })
+    return combine(states)
+  }
+  return visit(null)
+}
+
+/** Read and normalize `@deepseek-ai/dsh-timeline`'s projection view when present. */
+function readTimeline(values: AuthoritativeProjectionValues): TimelineSnapshot | null {
+  const view: TimelineWireView | undefined = values.timeline
+  if (view === undefined || view === null) return null
+
+  const rawTrees = Array.isArray(view.trees) ? view.trees : []
+  const rawAnnotations = Array.isArray(view.annotations) ? view.annotations : []
+  const activeTreeId = typeof view.activeTreeId === 'string' && view.activeTreeId.length > 0 ? view.activeTreeId : null
+  const error = typeof view.error === 'string' && view.error.trim().length > 0 ? view.error : null
+
+  const trees: TimelineTreeSummary[] = []
+  let activeTasks: TimelineTaskSnapshot[] = []
+  let activeTreeStatus: TimelineTaskStatus | null = null
+
+  for (const tree of rawTrees) {
+    const rawTasks = Array.isArray(tree.tasks) ? tree.tasks : []
+    const priorities = resolveEffectivePriorities(rawTasks)
+    const liveTasks: TimelineTaskSnapshot[] = []
+    for (const task of rawTasks) {
+      const status = normalizeTimelineStatus(task.status)
+      if (status === 'retired') continue
+      liveTasks.push({
+        id: task.id,
+        parent: task.parent ?? null,
+        title: typeof task.title === 'string' ? task.title : '',
+        status,
+        done: normalizeDonePair(task.done, status),
+        priority: priorities.get(task.id) ?? null,
+        note: typeof task.note === 'string' ? task.note : '',
+        details: typeof task.details === 'string' ? task.details : '',
+      })
+    }
+
+    const parentIds = new Set<string>(
+      liveTasks.map((task) => task.parent).filter((parent): parent is string => parent !== null),
+    )
+    const leaves = liveTasks.filter((task) => !parentIds.has(task.id))
+    const doneCount = leaves.filter((task) => task.status === 'done').length
+    const pausedCount = leaves.filter((task) => task.status === 'paused').length
+    const blockedCount = leaves.filter((task) => task.status === 'blocked').length
+    const status = deriveTreeStatus(liveTasks)
+    const active = tree.id === activeTreeId
+
+    trees.push({
+      id: tree.id,
+      title: typeof tree.title === 'string' ? tree.title : '',
+      description: typeof tree.description === 'string' ? tree.description : '',
+      status,
+      active,
+      total: leaves.length,
+      done: doneCount,
+      unfinished: leaves.length - doneCount,
+      paused: pausedCount,
+      blocked: blockedCount,
+    })
+
+    if (active) {
+      activeTasks = liveTasks
+      activeTreeStatus = status
+    }
+  }
+
+  const openAnnotations: TimelineAnnotationSnapshot[] = []
+  let hasPendingPause = false
+
+  for (const annotation of rawAnnotations) {
+    if (annotation.control?.action === 'pause' && annotation.control.outcome === null) {
+      hasPendingPause = true
+    }
+    const isOpen =
+      annotation.reply === null &&
+      (annotation.control === undefined || annotation.control.outcome === null)
+    if (!isOpen) continue
+    const target = annotation.target
+    openAnnotations.push({
+      id: annotation.id,
+      targetKind: target.kind,
+      ...(target.kind === 'tree' || target.kind === 'task' ? { targetTree: target.tree } : {}),
+      ...(target.kind === 'task' ? { targetTask: target.task } : {}),
+      ...(target.kind === 'report' ? { targetReport: target.report } : {}),
+      text: typeof annotation.text === 'string' ? annotation.text : '',
+      ...(annotation.control === undefined ? {} : { requestedAction: annotation.control.action }),
+    })
+  }
+
+  if (trees.length === 0 && openAnnotations.length === 0 && !hasPendingPause && error === null) {
+    return null
+  }
+
+  return {
+    activeTreeId,
+    activeTreeStatus,
+    trees,
+    activeTasks,
+    openAnnotations,
+    hasPendingPause,
+    error,
+  }
 }
 
 /**
@@ -175,16 +381,16 @@ export function readRunningChildren(ctx: Context, agent: AgentView): RunningChil
  */
 export function collectAuthoritativeState(ctx: Context, agent: AgentView): AuthoritativeState {
   const { goal, goalError } = readGoal(ctx, agent)
-  // Read the public wire views at one complete, synchronous cut. Unlike the
-  // deprecated cachedSnapshot/stateOf faces this includes unmaterialized state.
+  // Read the public DSH 0.3 projection wire views at one synchronous cut.
   let values: AuthoritativeProjectionValues = {}
   const projections = ctx.get('sessionProjections') as SessionProjectionsService | undefined
   if (projections !== undefined) {
-    values = projections.snapshot(agent.session, new Set(['todos', 'userQuestions'])).values
+    values = projections.getProjections(agent.session, new Set(['todos', 'userQuestions', 'timeline'])).values
   }
   return {
     goal,
     ...(goalError === undefined ? {} : { goalError }),
+    timeline: readTimeline(values),
     todos: readTodos(values),
     questions: readQuestions(values),
     jobs: readRunningJobs(ctx, agent),
@@ -210,6 +416,11 @@ export function handoffContinuationBlockers(ctx: Context, agent: AgentView): Con
   }
   if (state.goal !== null && (state.goal.phase === 'paused' || state.goal.phase === 'blocked')) {
     blockers.push(`the goal is ${state.goal.phase}; a handoff continuation must not resume it`)
+  }
+  if (state.timeline?.hasPendingPause) {
+    blockers.push('a Timeline pause request is pending; a handoff continuation must not override it')
+  } else if (state.timeline?.activeTreeStatus === 'paused') {
+    blockers.push('the active Timeline task tree is paused; a handoff continuation must not resume it')
   }
   if (state.questions.length > 0) blockers.push('a user question is still pending')
   if (state.jobs.length > 0) blockers.push('a background job owned by this session is still running')
