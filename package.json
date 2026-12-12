@@ -36,7 +36,8 @@
     "build": "tsdown && tsc -p tsconfig.build.json",
     "pretest": "npm run build",
     "smoke": "node scripts/runtime-smoke.mjs",
-    "font:fetch": "node --import tsx scripts/fetch-font.mjs"
+    "font:fetch": "node --import tsx scripts/fetch-font.mjs",
+    "prepare": "npm run build"
   },
   "files": [
     "lib",
