@@ -286,9 +286,9 @@ test('documented commands match the package scripts', () => {
     'DEVELOPMENT.md must document the prebuilt lib/ layout',
   )
   assert.equal(
-    readme.includes(`dsh-better-compact@${pkg.version}`),
+    readme.includes('dsh plugin --profile <profile> add dsh-better-compact'),
     true,
-    `README install snippet must name the current version (${pkg.version})`,
+    'README install snippet must include the dsh plugin add command for dsh-better-compact',
   )
 })
 

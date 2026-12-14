@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="520" viewBox="0 0 1280 520" role="img" aria-labelledby="title desc">
+  <title id="title">dsh-better-compact 四种压缩模式与高级控制</title>
+  <desc id="desc">展示 goal、file-handoff、native、custom 四种模式，以及摘要路由、模型覆盖和图片检查点能力。</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#C5D0DE"/></marker>
+    <marker id="arrBrand" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#246FA3"/></marker>
+    <marker id="arrGoal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#15805B"/></marker>
+    <marker id="arrSub" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#6D4AFF"/></marker>
+    <marker id="arrPtc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#0E7490"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="1279" height="519" rx="16" fill="#F8FAFC" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="48" y="44" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" font-weight="700" fill="#B86207" text-anchor="start" dominant-baseline="central" letter-spacing="1.1">COMPACTION MODES &amp; CONTROLS</text>
+  <text x="48" y="76" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="28" font-weight="700" fill="#0F172A" text-anchor="start" dominant-baseline="central">四种模式按需切换，叠加独立摘要路由与图片检查点</text>
+  <text x="48" y="108" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="15" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">所有参数在设置页实时反映到容量过程图；按模型粒度可单独覆盖阈值与保留比例</text>
+  <rect x="48" y="166" width="396" height="142" rx="12" fill="#FFFFFF" stroke="#F5D594" stroke-width="1"/>
+  <rect x="64" y="182" width="114" height="24" rx="12" fill="#FFFBEB" stroke="#F5D594" stroke-width="1"/>
+  <text x="121" y="194" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#B86207" text-anchor="middle" dominant-baseline="central">goal</text>
+  <rect x="348" y="182" width="80" height="24" rx="12" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="388" y="194" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="500" fill="#475569" text-anchor="middle" dominant-baseline="central">默认推荐</text>
+  <text x="64" y="232" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16.5" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">目标导向压缩</text>
+  <text x="64" y="262" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">围绕当前目标与关键决策提炼摘要</text>
+  <text x="64" y="284" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#64748B" text-anchor="start" dominant-baseline="central">长程工程任务不丢主线与验收标准</text>
+  <rect x="460" y="166" width="396" height="142" rx="12" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1"/>
+  <rect x="476" y="182" width="114" height="24" rx="12" fill="#EAF4FB" stroke="#B9DAF0" stroke-width="1"/>
+  <text x="533" y="194" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#246FA3" text-anchor="middle" dominant-baseline="central">file-handoff</text>
+  <rect x="760" y="182" width="80" height="24" rx="12" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="800" y="194" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="500" fill="#475569" text-anchor="middle" dominant-baseline="central">超长任务</text>
+  <text x="476" y="232" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16.5" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">文件交接检查点</text>
+  <text x="476" y="262" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">把详细上下文沉淀到交接文件</text>
+  <text x="476" y="284" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#64748B" text-anchor="start" dominant-baseline="central">对话里只留精简索引，需要时再按文件读</text>
+  <rect x="48" y="324" width="396" height="142" rx="12" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1"/>
+  <rect x="64" y="340" width="114" height="24" rx="12" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="121" y="352" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#475569" text-anchor="middle" dominant-baseline="central">native</text>
+  <rect x="348" y="340" width="80" height="24" rx="12" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="388" y="352" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="500" fill="#475569" text-anchor="middle" dominant-baseline="central">兼容上游</text>
+  <text x="64" y="390" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16.5" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">原生基础摘要</text>
+  <text x="64" y="420" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">沿用 DSH 原生压缩提示与行为</text>
+  <text x="64" y="442" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#64748B" text-anchor="start" dominant-baseline="central">叠加本插件的预算控制、摘要路由与诊断</text>
+  <rect x="460" y="324" width="396" height="142" rx="12" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1"/>
+  <rect x="476" y="340" width="114" height="24" rx="12" fill="#F3F0FF" stroke="#D2C6FF" stroke-width="1"/>
+  <text x="533" y="352" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#6D4AFF" text-anchor="middle" dominant-baseline="central">custom</text>
+  <rect x="760" y="340" width="80" height="24" rx="12" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="800" y="352" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="500" fill="#475569" text-anchor="middle" dominant-baseline="central">高度定制</text>
+  <text x="476" y="390" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16.5" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">自定义压缩提示词</text>
+  <text x="476" y="420" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">默认预填 goal 模板，按团队习惯自由改写</text>
+  <text x="476" y="442" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="400" fill="#64748B" text-anchor="start" dominant-baseline="central">适合特定审计规范或固定交接格式</text>
+  <rect x="876" y="166" width="356" height="300" rx="12" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1"/>
+  <rect x="896" y="184" width="134" height="24" rx="12" fill="#FFFBEB" stroke="#F5D594" stroke-width="1"/>
+  <text x="963" y="196" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" font-weight="600" fill="#B86207" text-anchor="middle" dominant-baseline="central">配套增强能力</text>
+  <rect x="896" y="224" width="316" height="70" rx="8" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="912" y="248" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">独立摘要模型路由</text>
+  <text x="912" y="272" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">指定专用 provider / model 与 reasoningEffort</text>
+  <rect x="896" y="306" width="316" height="70" rx="8" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="912" y="330" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">按模型精细覆盖（modelPolicies）</text>
+  <text x="912" y="354" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">不同上下文窗口的模型配置各自阈值与余量</text>
+  <rect x="896" y="388" width="316" height="62" rx="8" fill="#F1F5F9" stroke="#DCE3EC" stroke-width="1"/>
+  <text x="912" y="412" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="600" fill="#0F172A" text-anchor="start" dominant-baseline="central">summaryImage 图片检查点</text>
+  <text x="912" y="434" font-family="'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5" font-weight="400" fill="#475569" text-anchor="start" dominant-baseline="central">固定 Noto Sans SC 字体 · 跨设备一致</text>
+</svg>
