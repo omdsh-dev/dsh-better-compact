@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import z from '@deepseek-ai/schemastery'
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import {
   COMPACTION_GENERATORS,
   COMPACTION_PLACEMENTS,
@@ -13,6 +15,7 @@ import {
   ROW_CONFIG_KEY,
   SUMMARY_IMAGE_MODES,
   deepFreeze,
+  nativeSupportsCompactionRetries,
   readConfig,
   resolveModeStrategy,
   toNativeConfig,
@@ -224,6 +227,36 @@ test('toNativeConfig strips enhanced-only keys and keeps native meanings', () =>
   for (const key of ['thresholdRatio', 'headroomTokens', 'retainRatio', 'summarizationProvider', 'maxTokens', 'auto']) {
     assert.ok(key in native, key)
   }
+})
+
+test('toNativeConfig omits compactionRetries when the host engine drops it (DSH 0.3.0-rc.4+)', () => {
+  const snapshot = normalize({
+    compactionRetries: 2,
+    modelPolicies: [
+      { provider: 'deepseek', model: 'deepseek-chat', compactionRetries: 3, maxOverflowRetries: 2 },
+    ],
+  })
+
+  const legacy = toNativeConfig(snapshot, { includeCompactionRetries: true })
+  assert.equal(legacy.compactionRetries, 2)
+  assert.equal(legacy.modelPolicies?.[0]?.compactionRetries, 3)
+
+  const modern = toNativeConfig(snapshot, { includeCompactionRetries: false })
+  assert.equal('compactionRetries' in modern, false)
+  assert.equal('compactionRetries' in (modern.modelPolicies?.[0] ?? {}), false)
+  assert.equal(modern.modelPolicies?.[0]?.maxOverflowRetries, 2)
+  assert.equal(modern.maxOverflowRetries, snapshot.maxOverflowRetries)
+})
+
+test('nativeSupportsCompactionRetries inspects real Schemastery BasicCompactionEngine.Config schemas', () => {
+  // Schemastery object schemas are callable functions (`typeof schema === 'function'`) with a `.dict` map.
+  const rc2Schema = z.object({ thresholdRatio: z.number(), compactionRetries: z.natural() })
+  const rc4Schema = z.object({ thresholdRatio: z.number(), maxPressureFailures: z.natural() })
+  assert.equal(nativeSupportsCompactionRetries(rc2Schema), true)
+  assert.equal(nativeSupportsCompactionRetries(rc4Schema), false)
+  assert.equal(nativeSupportsCompactionRetries(BasicCompactionEngine.Config), true)
+  assert.equal(nativeSupportsCompactionRetries(undefined), true)
+  assert.equal(nativeSupportsCompactionRetries({}), true)
 })
 
 test('the Config schema rejects exclusive ratio boundaries before readConfig runs', () => {

@@ -70,7 +70,13 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import { ROLE_OVERHEAD, estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
-import { configEquals, deepFreeze, resolveModeStrategy, toNativeConfig } from './config.ts'
+import {
+  configEquals,
+  deepFreeze,
+  nativeSupportsCompactionRetries,
+  resolveModeStrategy,
+  toNativeConfig,
+} from './config.ts'
 import {
   SUMMARY_IMAGE_CAPTION,
   SUMMARY_IMAGE_MODES,
@@ -549,7 +555,12 @@ export class BetterCompactEngine extends BasicCompactionEngine {
         }, options)
       },
     })
-    super(engineCtx, toNativeConfig(snapshot))
+    super(
+      engineCtx,
+      toNativeConfig(snapshot, {
+        includeCompactionRetries: nativeSupportsCompactionRetries(BasicCompactionEngine.Config),
+      }),
+    )
     engine = this
     this.snapshot = snapshot
     this.mode = snapshot.mode

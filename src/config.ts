@@ -669,23 +669,64 @@ export function readConfig(config?: unknown): ConfigSnapshot {
   })
 }
 
+/** Options shaping how {@link toNativeConfig} projects fields onto the host engine. */
+export interface NativeConfigOptions {
+  /**
+   * Whether the host `BasicCompactionEngine` schema accepts `compactionRetries`.
+   * Defaults to `true` for DSH 0.3.0-rc.1..3 compatibility; pass `false` on
+   * DSH 0.3.0-rc.4+ where `compactionRetries` was removed and fails load as an
+   * unknown key.
+   */
+  readonly includeCompactionRetries?: boolean
+}
+
+/**
+ * Detect whether a host `BasicCompactionEngine.Config` schema still accepts
+ * `compactionRetries`.
+ *
+ * DSH 0.3.0-rc.4 removed `compactionRetries` from `BasicCompactionConfig` and
+ * rejects it loudly at load time (`unknown key "compactionRetries"`). Inspecting
+ * the runtime schema's `dict` lets `BetterCompactEngine` stay compatible with
+ * both DSH 0.3.0-rc.1..3 and DSH 0.3.0-rc.4+.
+ *
+ * @param schema - `BasicCompactionEngine.Config` object schema.
+ * @returns `false` only when the schema exposes a `dict` that omits `compactionRetries`.
+ */
+export function nativeSupportsCompactionRetries(schema: unknown): boolean {
+  if ((typeof schema !== 'object' && typeof schema !== 'function') || schema === null) return true
+  const dict = (schema as { readonly dict?: unknown }).dict
+  if (typeof dict !== 'object' || dict === null) return true
+  return Object.prototype.hasOwnProperty.call(dict, 'compactionRetries')
+}
+
 /**
  * Project one normalized configuration onto the native engine config.
  *
  * Enhanced-only keys are stripped; `maxTokens` is already resolved (the native
- * default is the resolved headroom). The native config keys, their units, and
- * their meanings are unchanged.
+ * default is the resolved headroom). When the host engine no longer accepts
+ * `compactionRetries` (DSH 0.3.0-rc.4+), that key is omitted from both the
+ * root config and every `modelPolicies` entry so plugin load succeeds.
  *
  * @param snapshot - normalized configuration from {@link readConfig}.
+ * @param options - host capability flags from {@link nativeSupportsCompactionRetries}.
  * @returns native engine config.
  */
-export function toNativeConfig(snapshot: ConfigSnapshot): BasicCompactionConfig {
+export function toNativeConfig(
+  snapshot: ConfigSnapshot,
+  options: NativeConfigOptions = {},
+): BasicCompactionConfig {
+  const includeCompactionRetries = options.includeCompactionRetries ?? true
   // `readConfig` guarantees exactly one retention form, while the snapshot type
   // keeps both as `number | null` because a live row may declare either one.
   const retention =
     snapshot.retainTokens !== null
       ? { retainTokens: snapshot.retainTokens }
       : { retainRatio: snapshot.retainRatio as number }
+  const modelPolicies = snapshot.modelPolicies.map((policy) => {
+    if (includeCompactionRetries) return { ...policy }
+    const { compactionRetries: _dropped, ...rest } = policy
+    return rest
+  })
   return {
     thresholdRatio: snapshot.thresholdRatio,
     headroomTokens: snapshot.headroomTokens,
@@ -693,9 +734,9 @@ export function toNativeConfig(snapshot: ConfigSnapshot): BasicCompactionConfig 
     summarizationProvider: snapshot.summarizationProvider,
     summarizationModel: snapshot.summarizationModel,
     maxTokens: snapshot.maxTokens,
-    compactionRetries: snapshot.compactionRetries,
+    ...(includeCompactionRetries ? { compactionRetries: snapshot.compactionRetries } : {}),
     maxOverflowRetries: snapshot.maxOverflowRetries,
-    modelPolicies: snapshot.modelPolicies.map((policy) => ({ ...policy })),
+    modelPolicies,
     auto: snapshot.auto,
   }
 }
