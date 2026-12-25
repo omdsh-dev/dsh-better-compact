@@ -1,11 +1,10 @@
 /**
- * Read-only live-state collection shared by enhanced summaries and the
- * handoff continuation guard.
+ * Read-only live-state collection used to expand optional template variables
+ * in custom compaction prompts.
  *
- * Optional services may be absent. A registered projection read must succeed:
- * treating an unreadable pending question or Timeline pause request as empty
- * could wrongly auto-continue. The plugin never mutates goals, timelines,
- * todos, questions, jobs, or child agents.
+ * Optional services may be absent. A registered projection read must succeed
+ * instead of silently pretending there is no pending work. The plugin never
+ * mutates goals, timelines, todos, questions, jobs, or child agents.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -45,12 +44,6 @@ export interface GoalReadResult {
   readonly goal: GoalSnapshot | null
   /** Present when the goal service was registered but unreadable. */
   readonly goalError?: string
-}
-
-/** Blockers plus the state they were derived from. */
-export interface ContinuationGuard {
-  readonly blockers: string[]
-  readonly state: AuthoritativeState
 }
 
 const VALID_TIMELINE_STATUSES: ReadonlySet<string> = new Set([
@@ -396,34 +389,4 @@ export function collectAuthoritativeState(ctx: Context, agent: AgentView): Autho
     jobs: readRunningJobs(ctx, agent),
     children: readRunningChildren(ctx, agent),
   }
-}
-
-/**
- * Reasons the handoff mode must NOT schedule an automatic continuation.
- * An empty array means continuing is allowed by the read-only state.
- *
- * @param ctx - engine context.
- * @param agent - target live agent.
- * @returns blockers plus collected state.
- */
-export function handoffContinuationBlockers(ctx: Context, agent: AgentView): ContinuationGuard {
-  const state = collectAuthoritativeState(ctx, agent)
-  const blockers: string[] = []
-  if (agent.status !== 'idle') blockers.push(`agent status is ${String(agent.status)}, not idle`)
-  const inbox = agent.inbox
-  if (inbox !== undefined && (inbox.nextTurn.length > 0 || inbox.nextStep.length > 0)) {
-    blockers.push('the agent has queued input; that input owns the next turn')
-  }
-  if (state.goal !== null && (state.goal.phase === 'paused' || state.goal.phase === 'blocked')) {
-    blockers.push(`the goal is ${state.goal.phase}; a handoff continuation must not resume it`)
-  }
-  if (state.timeline?.hasPendingPause) {
-    blockers.push('a Timeline pause request is pending; a handoff continuation must not override it')
-  } else if (state.timeline?.activeTreeStatus === 'paused') {
-    blockers.push('the active Timeline task tree is paused; a handoff continuation must not resume it')
-  }
-  if (state.questions.length > 0) blockers.push('a user question is still pending')
-  if (state.jobs.length > 0) blockers.push('a background job owned by this session is still running')
-  if (state.children.length > 0) blockers.push('a child agent is still running')
-  return { blockers, state }
 }

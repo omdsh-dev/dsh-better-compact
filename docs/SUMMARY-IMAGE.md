@@ -9,10 +9,10 @@
 | 键 | `summaryImage` |
 | 类型 / 默认 | boolean / `false` |
 | 生效时机 | volatile（与其他 volatile 字段一致：保存后引擎仍用载入时的快照，重载 profile 才生效） |
-| 生效模式 | 仅 `goal` 与 `custom` |
-| 无效模式 | `handoff` 与 `native`：设置页开关在这两种模式下 disabled，已保存的值保留但不参与压缩 |
+| 生效模式 | 全部 5 种增强模式：`handoff`、`pre-handoff`、`agentic-handoff`、`agentic-pre-handoff`、`custom`（即除 `native` 外的所有模式） |
+| 无效模式 | 仅 `native`：设置页开关在 `native` 模式下 disabled，已保存的值保留但不参与压缩 |
 
-`handoff` 永不渲染：它的检查点必须是逐字可读的文档。`native` 走宿主摘要器，本插件不接管其检查点内容。
+`native` 走宿主摘要器，本插件不接管其检查点内容。所有增强模式在开启 `summaryImage` 时都会保留 `SUMMARY_PREFIX` + `<compacted-summary>` 边界与 `rawOutput`，仅把检查点摘要正文替换为渲染图片（与可选精确串清单）。
 
 **谁在管压缩，比模式更重要。** 本插件只在两种情况下拥有压缩权：会话没有 agent preset（host 平面，如 headless），或会话选了 `better-compact` preset。Web 里新建会话默认是 `standard` preset，它自带 `@deepseek-ai/dsh-compaction-basic` 作为 compaction 服务，插件按既有语义**主动让位**（`_supersededByPreset`），此时 `summaryImage` 完全不参与，检查点一定是纯文本。判断方法：会话日志 `session` 事件的 `agentPreset` 字段；要生效就选 `Better Compact` preset，或把 `agent-preset-registry` 的 `default` 指到 `better-compact`。
 

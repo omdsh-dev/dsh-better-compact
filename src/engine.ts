@@ -1,31 +1,47 @@
 /**
  * dsh-better-compact engine — one native-compatible compaction provider.
  *
- * This class extends `BasicCompactionEngine` and customizes only its public
- * `summarize()` hook (plus the manual entry's post-success continuation and a
- * cross-realm guard). Selection, retention, the durable compaction transaction,
- * locking, flush, overflow recovery, and retry bounds all stay in the inherited
- * native implementation: successful compactions still produce exactly the
- * native `compaction/start` → `compaction/summary` → checkpoint replacement →
- * `compaction/end` sequence.
+ * This class extends `BasicCompactionEngine`. In `native` mode every entry
+ * point (`compactRegion`, `compactNow`, `summarize`) delegates directly to the
+ * inherited native implementation untouched.
  *
- * The enhanced modes reuse the native one-shot request shape (replayed
- * system/tool/history prefix + a final user instruction) so the provider's warm
- * prefix stays reusable; only the instruction, authoritative state, reasoning
- * effort, and post-output validation differ. Native mode delegates to the
- * inherited implementation untouched.
+ * In the 5 enhanced modes (`handoff`, `pre-handoff`, `agentic-handoff`,
+ * `agentic-pre-handoff`, `custom`), execution splits orthogonally via
+ * `resolveModeStrategy(snapshot)` into:
+ *   - **placement**:
+ *     - `'handoff'`: full current surface as summarization input (100% KV cache
+ *       hit), committed as `[system, ...recentTail, user(SUMMARY_PREFIX + summary)]`
+ *       (using an empty-content `user/message` compact-checkpoint placeholder
+ *       stripped before adapter dispatch by a prepended `llm/stream` listener +
+ *       appended `user/message` checkpoint when a retained tail exists after
+ *       `end`, or a direct `user/message` replacement when there is no tail).
+ *     - `'pre-handoff'`: pre-recent span as summarization input, committed as
+ *       `[system, user(SUMMARY_PREFIX + summary), ...recentTail]`.
+ *   - **generator**:
+ *     - `'oneshot'`: direct `ctx.llm.stream()` call with `handoffInstruction()`
+ *       (or expanded `customPrompt`).
+ *     - `'agentic'`: official in-memory forked sidechat agent writing to
+ *       `$DSH_HOME/cache/better-compact/handoffs/<safeSessionId>/handoff_v{n}.md`
+ *       under a monotonic `tools.guard()`, falling back cleanly to one-shot if
+ *       unavailable or if no non-empty file was written.
  *
- * The `BETTER_COMPACT_ROUTE` and `BETTER_COMPACT_BUDGET` failure codes are this
- * plugin's own inspect classification vocabulary, carried on `LlmError` because
- * that is the failure type the compaction seam already surfaces. Upstream types
- * its code parameter as the builtin set only, and the constructor does not
- * validate it, so those two literals are asserted once at each site.
+ * The `BETTER_COMPACT_ROUTE`, `BETTER_COMPACT_BUDGET`, and
+ * `BETTER_COMPACT_IMAGE` failure codes are this plugin's own inspect
+ * classification vocabulary, carried on `LlmError`.
  */
 
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import z from '@deepseek-ai/schemastery'
 import type { Context, EventOptions } from '@deepseek-ai/cordis'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
+import {
+  CompactionId,
+  ManualCompactionError,
+  compactCheckpointSource,
+  toolPairingBalancedAfter,
+  toolPairingBalancedBefore,
+} from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -35,6 +51,8 @@ import {
   contentHasImage,
   createUserMessage,
   errorChain,
+  isAgentLoopRequest,
+  markAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm'
 import type {
   BuiltinLlmFailureCode,
@@ -46,46 +64,47 @@ import type {
   ReasoningEffortId,
   RequestMessage,
   RequestUserInput,
+  UserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
-import { configEquals, deepFreeze, toNativeConfig } from './config.ts'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
+import { ROLE_OVERHEAD, estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
+import { configEquals, deepFreeze, resolveModeStrategy, toNativeConfig } from './config.ts'
 import {
   SUMMARY_IMAGE_CAPTION,
   SUMMARY_IMAGE_MODES,
 } from './shared/contract.ts'
 import type {
   CompactionMode,
+  CompactionPlacement,
   ConfigSnapshot,
-  EnhancedMode,
-  SummaryImagePage,
   SummaryImageRequest,
 } from './shared/contract.ts'
 import { renderSummaryImages } from './summary-image.ts'
 import { requireFontPath } from './font.ts'
 import { extractExactStrings, formatExactStrings } from './exact-strings.ts'
-import { BudgetConfigError, resolveTargetPolicy, routedTarget } from './budget.ts'
+import { BudgetConfigError, resolveTargetPolicy, routedTarget, selectCompactableRange } from './budget.ts'
 import {
-  assertSummaryStructure,
+  SUMMARY_PREFIX,
+  agenticHandoffInstruction,
+  assertSummaryNonEmpty,
   buildCustomInstruction,
-  buildInstruction,
-  composeHandoffDocument,
-  continuationText,
   customPromptVariables,
-  redactContentBlocks,
-  redactSecrets,
-  renderStateBlock,
+  frameHandoffSummary,
+  handoffInstruction,
 } from './prompts.ts'
 import type { PromptPolicyView } from './prompts.ts'
-import { writeHandoffFile } from './handoff.ts'
-import { collectAuthoritativeState, handoffContinuationBlockers } from './state.ts'
+import { collectAuthoritativeState } from './state.ts'
 import {
   activeSummaryMode,
+  isCompactionSidechat,
   lastCompactionFailure,
   markSummaryEnd,
   markSummaryStart,
   recordCompactionFailure,
-  recordContinuationOutcome,
 } from './live.ts'
+import { runAgenticHandoff } from './agentic.ts'
 import { serviceIdentity } from './identity.ts'
 import { optionalService } from './shared/services.ts'
 import type { AgentPresetsService } from './shared/services.ts'
@@ -121,11 +140,6 @@ async function imageStep<T>(what: string, run: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Verified handoff path per session, consumed by the manual entry point. */
-const handoffBySession = new Map<string, { readonly path: string; readonly bytes: number }>()
-/** Manual compactions that already scheduled their one continuation. */
-const continuedCompactions = new Set<string>()
-
 /**
  * The summarizer hook is protected on the inherited class, so its argument and
  * result types are derived from it rather than rebuilt here.
@@ -152,6 +166,13 @@ type ResolvedPolicy = ReturnType<typeof resolveTargetPolicy>
  * fields exist in that branch, and only these are read from it.
  */
 type SummaryRoutePolicy = Pick<ResolvedPolicy, 'summarizationProvider' | 'summarizationModel' | 'maxTokens'>
+
+/** Resolved route, policy, and whether summarization follows the session's own model. */
+interface ResolvedSummaryRoute {
+  readonly target: SummaryTarget
+  readonly policy: ResolvedPolicy | SummaryRoutePolicy
+  readonly followsSessionModel: boolean
+}
 
 /** The exact argument the tool-schema estimator accepts; only its `tools` field is priced. */
 type ToolsHeader = Parameters<typeof estimateToolsTokens>[0]
@@ -196,17 +217,58 @@ type DynamicOn = (
   options?: boolean | EventOptions,
 ) => () => boolean
 
-/** Keep process-local auxiliary maps bounded. */
-function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
-  map.delete(key)
-  map.set(key, value)
-  while (map.size > 200) map.delete(map.keys().next().value as K)
+/** One validated inclusive span of current surface positions. */
+interface SurfaceSelection {
+  readonly start: SessionSeq
+  readonly end: SessionSeq
+  readonly startIdx: number
+  readonly endIdx: number
+  readonly shadowedSeqs: readonly SessionSeq[]
+}
+
+/** A selection with its priced snapshot, replay input, and sidechat fork cut. */
+interface PreparedCompaction extends SurfaceSelection {
+  readonly measurement: TokenMeasurement
+  readonly selectedNodes: TokenMeasurement['nodes']
+  readonly shadowedTokenCount: number
+  readonly shadowedRouteTokenCount: number
+  readonly inputSeqs: readonly SessionSeq[]
+  readonly input: SummarizationInput
+  readonly forkBoundarySeq: SessionSeq
+}
+
+type SummarizedCompaction = PreparedCompaction & SummaryResult & {
+  readonly checkpointMessage: UserMessage
+}
+
+interface EnhancedTransactionOptions {
+  readonly owner: 'current-turn' | null
+  readonly stability: 'whole-surface' | 'selected-span'
+  readonly placement: CompactionPlacement
+  readonly summaryPrefix: string
+  readonly flush?: () => Promise<void>
+  readonly sourceCommandId?: CommandId
+}
+
+interface CompactionEntryState {
+  readonly openTurn: number | null
+  readonly unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
+  readonly latestEndSeedSeq: SessionSeq | undefined
+}
+
+/**
+ * Rejects a summary whose replacement boundaries are no longer the ones it was
+ * built from, matching upstream `SurfaceChangedError` classification.
+ */
+class SurfaceChangedError extends Error {}
+
+interface TransactionFailure {
+  readonly error: unknown
+  readonly stage: 'summary' | 'commit'
 }
 
 /**
  * The instruction the auxiliary request ends with, priced as a user message.
- * `estimateMessage` reads only `role` and `content`, so the identity fields a
- * durable message also carries cannot change the estimate.
  * @param text - rendered instruction.
  * @returns one user-role message carrying exactly that text.
  */
@@ -277,6 +339,15 @@ function noTargetError(): LlmError {
   )
 }
 
+/** Fall back to `agent.model.current()` when no request header was logged yet. */
+function routeFromModelSelection(agent: Agent): SummaryTarget | undefined {
+  const current = agent.model?.current?.()
+  if (current === undefined) return undefined
+  if (typeof current.provider !== 'string' || current.provider.length === 0) return undefined
+  if (typeof current.model !== 'string' || current.model.length === 0) return undefined
+  return { provider: current.provider, model: current.model }
+}
+
 /**
  * Fall back to the AgentOptions pair when no request was routed yet.
  * @param agent - agent whose routing options are read.
@@ -290,6 +361,150 @@ function routeFromAgentOptions(agent: Agent): SummaryTarget | undefined {
   return { provider, model }
 }
 
+/** Return the `system/message` holding surface node 0, if any. */
+function systemHead(session: Session, headSeq: SessionSeq): SessionEvent<'system/message'> | undefined {
+  const head = session.eventAt(headSeq)
+  return head?.type === 'system/message' ? head : undefined
+}
+
+/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state. */
+function inspectCompactionEntryState(session: Session): CompactionEntryState {
+  let openTurn: number | null = null
+  let openTurnStateKnown = false
+  let unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
+  let compactionEntryStateKnown = false
+  let latestEndSeedSeq: SessionSeq | undefined
+  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event === undefined) continue
+    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
+      latestEndSeedSeq = event.seq
+    }
+    if (!compactionEntryStateKnown) {
+      if (event.type === 'compaction/start') {
+        unmatchedCompactionStart = event
+        compactionEntryStateKnown = true
+      } else if (event.type === 'compaction/end') {
+        compactionEntryStateKnown = true
+      }
+    }
+    if (!openTurnStateKnown) {
+      if (event.type === 'turn/start') {
+        openTurn = event.data.turn
+        openTurnStateKnown = true
+      } else if (event.type === 'turn/end') {
+        openTurnStateKnown = true
+      }
+    }
+    if (openTurnStateKnown && compactionEntryStateKnown && latestEndSeedSeq !== undefined) break
+  }
+  return { openTurn, unmatchedCompactionStart, latestEndSeedSeq }
+}
+
+/** Reject a durable unmatched compaction marker unless superseded by a seed cut. */
+function assertCompactionInactive(
+  unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined,
+  latestEndSeedSeq: SessionSeq | undefined,
+  stage: string,
+): void {
+  if (
+    unmatchedCompactionStart === undefined ||
+    (latestEndSeedSeq !== undefined && latestEndSeedSeq > unmatchedCompactionStart.seq)
+  ) {
+    return
+  }
+  throw new ManualCompactionError(
+    'busy',
+    `${stage}: compaction already in progress; the session compaction lock is already active`,
+  )
+}
+
+/** Validate one requested inclusive surface-position span before async work begins. */
+function validateSurfaceRegion(session: Session, start: SessionSeq, end: SessionSeq): SurfaceSelection {
+  const nodes = session.surface.nodes
+  const startIdx = nodes.indexOf(start)
+  const endIdx = nodes.indexOf(end)
+  if (startIdx === -1) throw new Error(`compactRegion: start seq ${start} not found in surface`)
+  if (endIdx === -1) throw new Error(`compactRegion: end seq ${end} not found in surface`)
+  if (startIdx > endIdx) {
+    throw new Error(
+      `compactRegion: start seq ${start} (position ${startIdx}) is after end seq ${end} (position ${endIdx}) on the surface`,
+    )
+  }
+  if (startIdx === 0 && systemHead(session, nodes[0]!) !== undefined) {
+    throw new Error('compactRegion: the selected range includes the protected initial system message')
+  }
+  if (!toolPairingBalancedBefore(session, nodes[startIdx]!)) {
+    throw new Error(
+      `compactRegion: start seq ${start} is not a balanced boundary (would split a step's tool-call/result pair)`,
+    )
+  }
+  if (!toolPairingBalancedAfter(session, nodes[endIdx]!)) {
+    throw new Error(
+      `compactRegion: end seq ${end} is not a balanced boundary (would split a step, or the step is still open)`,
+    )
+  }
+  return { start, end, startIdx, endIdx, shadowedSeqs: nodes.slice(startIdx, endIdx + 1) }
+}
+
+/**
+ * Identify the empty-content `user/message` placeholder written by `handoff`
+ * placement to shadow `start..end` in-place (V4 persistence-valid outside open
+ * steps) while the real checkpoint `user/message` is appended after `recentTail`.
+ */
+export function isEmptyCompactPlaceholder(message: RequestMessage): boolean {
+  return (
+    message.role === 'user' &&
+    message.content.length === 0 &&
+    'source' in message &&
+    message.source?.kind === 'compact-checkpoint'
+  )
+}
+
+/** Reconstruct the cacheable replay input for the chosen surface sequence list. */
+function buildSummarizationInput(
+  session: Session,
+  inputSeqs: readonly SessionSeq[],
+): SummarizationInput {
+  const header = session.requestHeader()
+  const firstNode = session.surface.nodes[0]
+  const head = firstNode === undefined ? undefined : systemHead(session, firstNode)
+  const system = head === undefined ? null : session.deriveEventMessage(head)
+  const regionMessages = inputSeqs
+    .map((seq) => {
+      const event = session.eventAt(seq)
+      return event === undefined ? null : session.deriveEventMessage(event)
+    })
+    .filter((message): message is Message => message !== null && !isEmptyCompactPlaceholder(message))
+  return {
+    ...(header?.tools === undefined ? {} : { tools: header.tools }),
+    messages: system === null ? regionMessages : [system, ...regionMessages],
+  }
+}
+
+/** Classify one closed manual attempt without weakening cancellation precedence. */
+function throwManualFailure(failure: TransactionFailure): never {
+  if (failure.stage === 'commit') {
+    throw new ManualCompactionError(
+      'commit',
+      'manual compaction did not commit cleanly',
+      { cause: failure.error },
+    )
+  }
+  if (failure.error instanceof SurfaceChangedError) {
+    throw new ManualCompactionError(
+      'changed',
+      'the compacted history changed during manual compaction',
+      { cause: failure.error },
+    )
+  }
+  throw new ManualCompactionError(
+    'summary',
+    'manual compaction could not produce a smaller summary',
+    { cause: failure.error },
+  )
+}
+
 export class BetterCompactEngine extends BasicCompactionEngine {
   static override inject = [...BasicCompactionEngine.inject, 'betterCompactConfig']
   static override Config: z = EMPTY_CONFIG
@@ -297,11 +512,10 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   static betterCompactEngine = true
 
   // Declared (not defined) fields: the constructor assigns them after `super()`,
-  // exactly as the pre-TypeScript source did, so the class emits no field
-  // initializers of its own.
+  // so the class emits no field initializers of its own.
   /** Frozen load-time configuration actually in force. */
   declare readonly snapshot: ConfigSnapshot
-  /** Enhanced mode in force for this engine instance. */
+  /** Mode in force for this engine instance. */
   declare readonly mode: CompactionMode
   /** True when this row config is the shipped empty config. */
   declare readonly rowConfigEmpty: boolean
@@ -318,10 +532,9 @@ export class BetterCompactEngine extends BasicCompactionEngine {
       )
     }
     const snapshot = companion.snapshot()
-    // Gate the native listeners at their public registration boundary. In rc.2
-    // model-switch pressure no longer dispatches through compactIfNeeded(), so
-    // guarding that method alone lets the host compact another preset's session.
-    // Keep native callbacks (including proposed-header pricing) unchanged.
+    // Gate the native listeners at their public registration boundary so:
+    // 1. A preset-owned compaction engine is never double-compacted by the host.
+    // 2. An internal agentic compaction sidechat never triggers recursive compaction.
     let engine: BetterCompactEngine
     const engineCtx = ctx.extend({
       on(event: string, listener: DynamicListener, options?: boolean | EventOptions): () => boolean {
@@ -329,7 +542,9 @@ export class BetterCompactEngine extends BasicCompactionEngine {
           return (ctx.on as DynamicOn)(event, listener, options)
         }
         return (ctx.on as DynamicOn)(event, function (this: unknown, payload: GatedEventPayload, next: NextContinuation) {
-          if (engine._supersededByPreset(payload.agent)) return next()
+          if (isCompactionSidechat(payload.agent.session.id) || engine._supersededByPreset(payload.agent)) {
+            return next()
+          }
           return listener.call(this, payload, next)
         }, options)
       },
@@ -339,6 +554,29 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     this.snapshot = snapshot
     this.mode = snapshot.mode
     this.rowConfigEmpty = Object.keys(rowConfig ?? {}).length === 0
+
+    // Strip empty handoff placeholder nodes from outgoing LLM requests before
+    // other `llm/stream` listeners run (`prepend: true`) so middleware runs once
+    // on the stripped request and no adapter sees a content-less user turn.
+    if (this.mode !== 'native') {
+      ctx.on(
+        'llm/stream',
+        (options, next) => {
+          if (!options.messages.some(isEmptyCompactPlaceholder)) return next()
+          const filteredMessages: RequestMessage[] = options.messages.filter(
+            (message) => !isEmptyCompactPlaceholder(message),
+          )
+          Object.freeze(filteredMessages)
+          const rewritten: GenerateOptions = Object.freeze({
+            ...options,
+            messages: filteredMessages,
+          })
+          if (isAgentLoopRequest(options)) markAgentLoopRequest(rewritten)
+          return ctx.llm.stream(rewritten)
+        },
+        { prepend: true },
+      )
+    }
   }
 
   /**
@@ -347,15 +585,13 @@ export class BetterCompactEngine extends BasicCompactionEngine {
    * @param input - replayed conversation prefix to condense.
    * @param agent - owner of the summarized session.
    * @param signal - optional cancellation forwarded to the adapter.
-   * @returns safe text summary blocks and the exact auxiliary call envelope.
+   * @returns safe summary blocks and the exact auxiliary call envelope.
    */
   override async summarize(
     input: SummarizationInput,
     agent: SummarizeAgent,
     signal?: AbortSignal,
   ): Promise<SummaryResult> {
-    // Native attempts are marked too, so inspect can distinguish a live
-    // in-flight attempt from an orphaned durable bracket.
     markSummaryStart(agent.session, this.mode)
     try {
       if (this.mode === 'native') return await super.summarize(input, agent, signal)
@@ -366,11 +602,8 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Automatic pressure/overflow entry. A Web session that selected a preset
-   * gets its own isolated `compaction` service, and that preset engine receives
-   * the same agent-scoped events. The host-plane engine must stay out of the
-   * way instead of double-compacting; a preset with no compaction group has no
-   * preset service and correctly falls back to this row.
+   * Automatic pressure/overflow entry. Skips internal compaction sidechats and
+   * sessions owned by a preset's own compaction engine.
    * @param agent - agent whose latest routed request is measured.
    * @param trigger - normal step-boundary pressure or overflow recovery.
    * @param signal - live turn cancellation signal.
@@ -381,7 +614,7 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     trigger: CompactionTrigger,
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
-    if (this._supersededByPreset(agent)) return null
+    if (isCompactionSidechat(agent.session.id) || this._supersededByPreset(agent)) return null
     try {
       return await super.compactIfNeeded(agent, trigger, signal)
     } catch (error) {
@@ -391,9 +624,44 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Manual idle compaction. On a live successful handoff compaction it
-   * schedules exactly one ordinary same-session follow-up, subject to the
-   * documented read-only safety checks.
+   * Compact one inclusive positional range from the agent-owned surface.
+   * Native mode delegates to `BasicCompactionEngine.compactRegion` untouched;
+   * enhanced modes execute the orthogonal `handoff` / `pre-handoff` transaction.
+   * @param start - inclusive first surface-node seq.
+   * @param end - inclusive last surface-node seq.
+   * @param agent - owner of the target session.
+   * @param signal - optional summarization cancellation signal.
+   * @returns the committed durable compaction result.
+   */
+  override async compactRegion(
+    start: SessionSeq,
+    end: SessionSeq,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): Promise<CompactionResult> {
+    if (this.mode === 'native') {
+      return await super.compactRegion(start, end, agent, signal)
+    }
+    const { placement } = resolveModeStrategy(this.snapshot)
+    return await this._compactEnhancedRegion(
+      agent.session,
+      start,
+      end,
+      agent,
+      {
+        owner: 'current-turn',
+        stability: 'whole-surface',
+        placement,
+        summaryPrefix: this._resolvedSummaryPrefix(),
+      },
+      signal,
+    )
+  }
+
+  /**
+   * Manual idle compaction (`retainTokens = 0`, matching native).
+   * Commits the checkpoint according to the configured mode and stops cleanly
+   * with no automatic continuation.
    * @param agent - idle agent whose next-turn admission this call reserves.
    * @param signal - cancellation scoped to this compaction request.
    * @param sourceCommandId - initiating command identity for presentation.
@@ -404,22 +672,85 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     signal: AbortSignal,
     sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
-    try {
-      const result = await super.compactNow(agent, signal, sourceCommandId)
-      if (result !== null) {
-        if (this.mode === 'handoff') {
-          await this._maybeContinue(agent, result, signal)
-        } else {
-          handoffBySession.delete(agent.session.id)
+    if (this.mode === 'native') {
+      try {
+        return await super.compactNow(agent, signal, sourceCommandId)
+      } catch (error) {
+        if (!(error instanceof ManualCompactionError && error.code === 'busy')) {
+          recordCompactionFailure(agent.session, classifyFailure(error), errorChain(error))
         }
+        throw error
       }
-      return result
+    }
+
+    signal.throwIfAborted()
+    const { placement } = resolveModeStrategy(this.snapshot)
+    const summaryPrefix = this._resolvedSummaryPrefix()
+    let runPromise: Promise<CompactionResult | null>
+    try {
+      runPromise = agent.runMaintenance(async (agentSignal) => {
+        const operationSignal = AbortSignal.any([agentSignal, signal])
+        try {
+          operationSignal.throwIfAborted()
+          const range = selectCompactableRange(
+            agent.session,
+            this.ctx.tokenMeter.measure(agent.session),
+            0,
+          )
+          if (range === null) return null
+          return await this._compactEnhancedRegion(
+            agent.session,
+            range.start,
+            range.end,
+            agent,
+            {
+              owner: null,
+              stability: 'selected-span',
+              placement,
+              summaryPrefix,
+              ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+              flush: async () => {
+                await this.ctx.sessions.flush(agent.session)
+              },
+            },
+            operationSignal,
+          )
+        } catch (error: unknown) {
+          if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
+            throw new ManualCompactionError(
+              'cancelled',
+              'manual compaction was cancelled',
+              { cause: error },
+            )
+          }
+          operationSignal.throwIfAborted()
+          throw error
+        }
+      })
+    } catch (error: unknown) {
+      throw new ManualCompactionError(
+        'busy',
+        'manual compaction requires an idle agent with no waking queued work',
+        { cause: error },
+      )
+    }
+
+    try {
+      return await runPromise
     } catch (error) {
       if (!(error instanceof ManualCompactionError && error.code === 'busy')) {
         recordCompactionFailure(agent.session, classifyFailure(error), errorChain(error))
       }
       throw error
     }
+  }
+
+  /** Effective checkpoint prefix for enhanced modes. */
+  _resolvedSummaryPrefix(): string {
+    if (this.mode === 'custom' && this.snapshot.customSummaryPrefix.trim().length > 0) {
+      return this.snapshot.customSummaryPrefix.trim()
+    }
+    return SUMMARY_PREFIX
   }
 
   /**
@@ -439,87 +770,107 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Resolve the summary route exactly like the native engine.
+   * Resolve the summary route and whether summarization follows the session's
+   * own model (no explicit `summarizationProvider`/`summarizationModel`).
    * @param agent - agent whose routed target and options are read.
-   * @returns the resolved target and its effective policy.
+   * @returns the resolved target, effective policy, and inheritance flag.
    * @throws with code BETTER_COMPACT_ROUTE when no route exists.
    */
-  _resolveRoute(agent: Agent): { target: SummaryTarget; policy: ResolvedPolicy | SummaryRoutePolicy } {
+  _resolveRoute(agent: Agent): ResolvedSummaryRoute {
     const snapshot = this.snapshot
-    const conversationTarget = routedTarget(agent.session) ?? routeFromAgentOptions(agent)
-    const policy = conversationTarget === undefined
-      ? {
-          summarizationProvider: snapshot.summarizationProvider,
-          summarizationModel: snapshot.summarizationModel,
-          maxTokens: snapshot.maxTokens,
-        }
-      : resolveTargetPolicy(snapshot, conversationTarget)
-    const configured = policy.summarizationProvider.length > 0
-      ? { provider: policy.summarizationProvider, model: policy.summarizationModel }
-      : undefined
-    const latest = routedTarget(agent.session)
-    const target = configured ?? latest ?? routeFromAgentOptions(agent)
+    const conversationTarget =
+      routedTarget(agent.session) ?? routeFromModelSelection(agent) ?? routeFromAgentOptions(agent)
+    const policy =
+      conversationTarget === undefined
+        ? {
+            summarizationProvider: snapshot.summarizationProvider,
+            summarizationModel: snapshot.summarizationModel,
+            maxTokens: snapshot.maxTokens,
+          }
+        : resolveTargetPolicy(snapshot, conversationTarget)
+    const configured =
+      policy.summarizationProvider.length > 0
+        ? { provider: policy.summarizationProvider, model: policy.summarizationModel }
+        : undefined
+    const target = configured ?? conversationTarget
     if (target === undefined) throw noTargetError()
-    return { target, policy }
+    return {
+      target,
+      policy,
+      followsSessionModel: configured === undefined,
+    }
   }
 
   /**
-   * Validate the saved effort against the exact summary model's capabilities.
+   * Resolve the reasoning effort for one summarization call:
+   * - Explicit `snapshot.reasoningEffort`: validate strictly against
+   *   `info.reasoning.efforts` and fail closed with `UNSUPPORTED_REASONING_EFFORT`.
+   * - Empty `snapshot.reasoningEffort` while following the session's own model:
+   *   inherit `agent.model?.current()?.reasoningEffort ?? agent.session.requestHeader()?.config.reasoningEffort`
+   *   so KV cache is never invalidated by switching thinking level.
+   * - Empty `snapshot.reasoningEffort` with an explicit summary model override:
+   *   return `undefined` so the target summary model uses its own default.
+   *
    * @param info - resolved model facts for the summary target.
-   * @returns the supported effort, or undefined when none is configured.
-   * @throws with code UNSUPPORTED_REASONING_EFFORT when the model cannot honor it.
+   * @param agent - optional owning agent supplying active session effort.
+   * @param followsSessionModel - true when no separate summary model override was configured.
+   * @returns the resolved reasoning effort, or undefined.
+   * @throws with code UNSUPPORTED_REASONING_EFFORT when an explicit effort is unsupported.
    */
-  _resolveEffort(info: LlmResolvedModelInfo): ReasoningEffortId | undefined {
-    const effort = this.snapshot.reasoningEffort
-    if (effort.length === 0) return undefined
-    const reasoning = info.reasoning
-    if (reasoning === undefined || !reasoning.efforts.some((candidate) => candidate.id === effort)) {
-      throw new LlmError(
-        `provider "${info.provider}" model "${info.id}" does not support reasoning effort "${effort}"; choose a supported effort or clear reasoningEffort (no substitution is performed)`,
-        'UNSUPPORTED_REASONING_EFFORT',
-      )
+  _resolveEffort(
+    info: LlmResolvedModelInfo,
+    agent?: Agent,
+    followsSessionModel = true,
+  ): ReasoningEffortId | undefined {
+    const configuredEffort = this.snapshot.reasoningEffort
+    if (configuredEffort.length > 0) {
+      const reasoning = info.reasoning
+      if (reasoning === undefined || !reasoning.efforts.some((candidate) => candidate.id === configuredEffort)) {
+        throw new LlmError(
+          `provider "${info.provider}" model "${info.id}" does not support reasoning effort "${configuredEffort}"; choose a supported effort or clear reasoningEffort (no substitution is performed)`,
+          'UNSUPPORTED_REASONING_EFFORT',
+        )
+      }
+      return configuredEffort as ReasoningEffortId
     }
-    return effort as ReasoningEffortId
+    if (!followsSessionModel || agent === undefined) return undefined
+    const inherited =
+      agent.model?.current?.()?.reasoningEffort ??
+      agent.session.requestHeader()?.config.reasoningEffort
+    if (typeof inherited !== 'string' || inherited.length === 0) return undefined
+    const efforts = info.reasoning?.efforts
+    if (efforts !== undefined && efforts.length > 0 && !efforts.some((candidate) => candidate.id === inherited)) {
+      return undefined
+    }
+    return inherited as ReasoningEffortId
   }
 
   /**
    * Estimate the auxiliary request size under the fixed token-meter heuristic.
    * @param input - replayed conversation prefix.
    * @param instruction - rendered instruction added as the final user message.
-   * @param effortIgnored - reserved argument kept from the previous signature.
    * @returns estimated prompt tokens for that request.
    */
-  _estimateRequest(input: SummarizationInput, instruction: string, effortIgnored?: unknown): number {
+  _estimateRequest(input: SummarizationInput, instruction: string): number {
     let tokens = 0
     for (const message of input.messages) tokens += estimateMessage(message)
     tokens += estimateMessage(instructionMessage(instruction))
     if (this.snapshot.cachePriority && input.tools !== undefined) {
-      // Only the tool schemas are priced; the estimator ignores every other
-      // envelope field, so a tools-only value stands in for the full header.
       tokens += estimateToolsTokens({ tools: [...input.tools] } as ToolsHeader)
     }
     return tokens
   }
 
   /**
-   * Build the full enhanced-mode instruction with complete authoritative state.
-   * Never degrades or drops state sections; fails closed with
-   * `BETTER_COMPACT_BUDGET` only if the whole request exceeds the model window.
-   * @param input - replayed conversation prefix.
-   * @param state - collected authoritative state.
-   * @param info - resolved model facts for the summary target.
-   * @param maxTokens - generation cap reserved for the summary.
-   * @returns the instruction text to send.
-   * @throws with code BETTER_COMPACT_BUDGET when the request exceeds contextWindow.
+   * Build the one-shot handoff instruction and fail closed with
+   * `BETTER_COMPACT_BUDGET` if the request exceeds the model's context window.
    */
-  _chooseInstruction(
+  _handoffInstruction(
     input: SummarizationInput,
-    state: ReturnType<typeof collectAuthoritativeState>,
     info: LlmResolvedModelInfo,
     maxTokens: number,
   ): string {
-    const mode = this.mode as EnhancedMode
-    const instruction = buildInstruction(mode, renderStateBlock(state, mode))
+    const instruction = handoffInstruction()
     const contextWindow = info.context?.contextWindow
     if (contextWindow !== undefined) {
       const estimated = this._estimateRequest(input, instruction)
@@ -534,16 +885,8 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Build the custom-mode instruction; the expanded prompt is the whole request.
-   * @param input - replayed conversation prefix.
-   * @param state - collected authoritative state.
-   * @param info - resolved model facts for the summary target.
-   * @param maxTokens - generation cap reserved for the summary.
-   * @param sessionId - session identity exposed as a prompt variable.
-   * @param target - resolved summary target.
-   * @param policy - effective policy for that target.
-   * @returns the expanded instruction text.
-   * @throws with code BETTER_COMPACT_BUDGET when the request does not fit.
+   * Build the custom-mode instruction; expands optional `{{...}}` variables
+   * (including `{{handoffPath}}`) and checks the model context window.
    */
   _customInstruction(
     input: SummarizationInput,
@@ -553,13 +896,13 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     sessionId: string,
     target: SummaryTarget,
     policy: ResolvedPolicy | SummaryRoutePolicy,
+    handoffPath?: string,
   ): string {
-    // Only the readable policy subset reaches the prompt variables; the
-    // snapshot fallback simply carries none of them, exactly as before.
     const variables = customPromptVariables(state, {
       target,
       policy: policy as PromptPolicyView,
       sessionId,
+      ...(handoffPath === undefined ? {} : { handoffPath }),
     })
     const instruction = buildCustomInstruction(this.snapshot.customPrompt, variables)
     const contextWindow = info?.context?.contextWindow
@@ -576,25 +919,414 @@ export class BetterCompactEngine extends BasicCompactionEngine {
   }
 
   /**
-   * Enhanced-mode summarization (goal, handoff, or custom).
-   * @param input - replayed conversation prefix to condense.
-   * @param agent - owner of the summarized session.
-   * @param signal - optional cancellation forwarded to the adapter.
-   * @returns safe summary blocks and the exact auxiliary call envelope.
+   * Run the enhanced compaction transaction with orthogonal `handoff` vs
+   * `pre-handoff` input selection and surface assembly.
+   */
+  async _compactEnhancedRegion(
+    session: Session,
+    start: SessionSeq,
+    end: SessionSeq,
+    agent: Agent,
+    options: EnhancedTransactionOptions,
+    signal?: AbortSignal,
+  ): Promise<CompactionResult> {
+    if (options.owner === null) signal?.throwIfAborted()
+    const selection = validateSurfaceRegion(session, start, end)
+    const entryState = inspectCompactionEntryState(session)
+    assertCompactionInactive(
+      entryState.unmatchedCompactionStart,
+      entryState.latestEndSeedSeq,
+      'compaction',
+    )
+
+    let owner: number | null
+    if (options.owner === null) {
+      if (entryState.openTurn !== null) {
+        throw new ManualCompactionError('busy', 'manual compaction: the session already has an open turn')
+      }
+      owner = null
+    } else {
+      if (entryState.openTurn === null) {
+        throw new Error('compactRegion: no open turn — automatic compaction events must be enclosed in a turn')
+      }
+      owner = entryState.openTurn
+    }
+
+    const compactionId = CompactionId(randomUUID())
+    const lifecycle = {
+      compactionId,
+      ...(options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId }),
+      turn: owner,
+    }
+    const startEvent = session.append('compaction/start', lifecycle)
+
+    const assertStable = (prepared: PreparedCompaction): void => {
+      if (options.stability === 'whole-surface') {
+        const current = this.ctx.tokenMeter.measure(session)
+        if (!isDeepStrictEqual(current.nodes, prepared.measurement.nodes)) {
+          throw new SurfaceChangedError('compaction: session surface changed during summarization')
+        }
+        return
+      }
+      let current: SurfaceSelection
+      try {
+        current = validateSurfaceRegion(session, prepared.start, prepared.end)
+      } catch (error: unknown) {
+        throw new SurfaceChangedError(
+          'compaction: the selected span is no longer a valid replacement target',
+          { cause: error },
+        )
+      }
+      if (!isDeepStrictEqual([...current.shadowedSeqs], [...prepared.shadowedSeqs])) {
+        throw new SurfaceChangedError('compaction: the selected span changed during summarization')
+      }
+      const measured = this.ctx.tokenMeter.measure(session).nodes.slice(current.startIdx, current.endIdx + 1)
+      if (!isDeepStrictEqual(measured, prepared.selectedNodes)) {
+        throw new SurfaceChangedError('compaction: the selected span was rewritten during summarization')
+      }
+    }
+
+    const prepare = (currentSelection: SurfaceSelection): PreparedCompaction => {
+      const measurement = this.ctx.tokenMeter.measure(session)
+      const selectedNodes = measurement.nodes.slice(currentSelection.startIdx, currentSelection.endIdx + 1)
+      if (
+        selectedNodes.length !== currentSelection.shadowedSeqs.length ||
+        selectedNodes.some((node, index) => node.seq !== currentSelection.shadowedSeqs[index])
+      ) {
+        throw new SurfaceChangedError('compaction: selected surface changed before summarization began')
+      }
+      const surfaceNodes = session.surface.nodes
+      const firstNonSystemIdx =
+        surfaceNodes.length > 0 && systemHead(session, surfaceNodes[0]!) !== undefined ? 1 : 0
+      const inputSeqs =
+        options.placement === 'handoff'
+          ? surfaceNodes.slice(firstNonSystemIdx)
+          : currentSelection.shadowedSeqs
+
+      // Fork boundary for agentic sidechat:
+      // - handoff placement: last event before `compaction/start` (full history + tail).
+      // - pre-handoff placement: highest seq in `shadowedSeqs` (usually `end`, clamped before `startEvent.seq`).
+      const maxBeforeStart = Math.max(0, Number(startEvent.seq) - 1)
+      const forkBoundarySeq =
+        options.placement === 'handoff'
+          ? SessionSeq(maxBeforeStart)
+          : SessionSeq(
+              Math.min(
+                maxBeforeStart,
+                currentSelection.shadowedSeqs.reduce(
+                  (max, seq) => (Number(seq) > max ? Number(seq) : max),
+                  Number(currentSelection.end),
+                ),
+              ),
+            )
+
+      return {
+        ...currentSelection,
+        measurement,
+        selectedNodes,
+        shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.heuristicTokens, 0),
+        shadowedRouteTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
+        inputSeqs,
+        input: buildSummarizationInput(session, inputSeqs),
+        forkBoundarySeq,
+      }
+    }
+
+    let failure: TransactionFailure | undefined
+    let flushFailure: unknown
+    let result: CompactionResult | undefined
+    let closed = false
+    let closing = false
+    let stage: TransactionFailure['stage'] = 'summary'
+
+    try {
+      let prepared = prepare(selection)
+      let summaryResult: SummaryResult
+      for (;;) {
+        signal?.throwIfAborted()
+        try {
+          summaryResult = await this._summarizeForTransaction(
+            prepared.input,
+            agent,
+            signal,
+            prepared.forkBoundarySeq,
+          )
+          break
+        } catch (error: unknown) {
+          if (signal?.aborted === true) throw error
+          assertStable(prepared)
+          const recovered = this.ctx.waterfall(
+            'compaction/summary-error',
+            {
+              session: agent.session,
+              sourceEventSeqs: prepared.inputSeqs,
+              error,
+              ...(signal === undefined ? {} : { signal }),
+            },
+            () => false,
+          )
+          if (!recovered) throw error
+          prepared = prepare(validateSurfaceRegion(agent.session, prepared.start, prepared.end))
+        }
+      }
+
+      const checkpointMessage = createUserMessage({
+        content: frameHandoffSummary(summaryResult.summary, options.summaryPrefix) as ContentBlock[],
+        source: compactCheckpointSource(compactionId, options.sourceCommandId),
+      })
+      const currentNodes = session.surface.nodes
+      const endIndex = currentNodes.indexOf(end)
+      const hasTailAfterEnd = endIndex >= 0 && endIndex < currentNodes.length - 1
+      const placeholderOverhead = options.placement === 'handoff' && hasTailAfterEnd ? ROLE_OVERHEAD : 0
+      const framedSummaryTokenCount = this.ctx.tokenMeter.estimateMessage(checkpointMessage) + placeholderOverhead
+      if (framedSummaryTokenCount >= prepared.shadowedRouteTokenCount) {
+        throw new Error(
+          `summary is not smaller than the shadowed content (${framedSummaryTokenCount} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`,
+        )
+      }
+
+      const summarized: SummarizedCompaction = {
+        ...prepared,
+        ...summaryResult,
+        checkpointMessage,
+      }
+
+      if (options.owner === null) signal?.throwIfAborted()
+      assertStable(summarized)
+      stage = 'commit'
+
+      const callRecord =
+        summarized.llmStreamCall === true
+          ? { rawOutput: summarized.rawOutput, llmStreamCall: true as const }
+          : summarized.rawOutput === undefined
+            ? {}
+            : { rawOutput: summarized.rawOutput }
+
+      const summaryEvent = session.append('compaction/summary', {
+        compactionId: startEvent.data.compactionId,
+        ...(startEvent.data.sourceCommandId === undefined
+          ? {}
+          : { sourceCommandId: startEvent.data.sourceCommandId }),
+        summary: summarized.summary,
+        ...callRecord,
+        shadowedRange: { start: summarized.start, end: summarized.end },
+        shadowedSeqs: [...summarized.shadowedSeqs],
+        shadowedTokenCount: summarized.shadowedTokenCount,
+        provider: summarized.provider,
+        model: summarized.model,
+        ...(summarized.maxTokens === undefined ? {} : { maxTokens: summarized.maxTokens }),
+        ...(summarized.usage === undefined ? {} : { usage: summarized.usage }),
+      })
+
+      // Check whether retained recent tail nodes exist after `end` on the current surface.
+      const commitNodes = session.surface.nodes
+      const commitEndIndex = commitNodes.indexOf(summarized.end)
+      const commitHasTail = commitEndIndex >= 0 && commitEndIndex < commitNodes.length - 1
+
+      if (options.placement === 'handoff' && commitHasTail) {
+        // Replace shadowed span in place with an empty compact-checkpoint user/message
+        // (100% V4 persistence-valid outside open steps and across cold restore;
+        // stripped before adapter dispatch by our `llm/stream` listener), then
+        // append the real framed checkpoint user/message after the retained tail.
+        const placeholder = createUserMessage({
+          content: [],
+          source: compactCheckpointSource(compactionId, options.sourceCommandId),
+        })
+        session.append('user/message', placeholder, {
+          surfaceOp: { op: 'replace', startSeq: summarized.start, endSeq: summarized.end },
+          sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...summarized.shadowedSeqs],
+        })
+        session.append('user/message', summarized.checkpointMessage, {
+          surfaceOp: 'append',
+          sourceEventSeqs: [startEvent.seq, summaryEvent.seq],
+        })
+      } else {
+        // Either `pre-handoff` placement or no retained tail after `end`.
+        session.append('user/message', summarized.checkpointMessage, {
+          surfaceOp: { op: 'replace', startSeq: summarized.start, endSeq: summarized.end },
+          sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...summarized.shadowedSeqs],
+        })
+      }
+
+      closing = true
+      const endEvent = session.append('compaction/end', lifecycle)
+      closed = true
+      result = {
+        compactionId: startEvent.data.compactionId,
+        ...(startEvent.data.sourceCommandId === undefined
+          ? {}
+          : { sourceCommandId: startEvent.data.sourceCommandId }),
+        startSeq: startEvent.seq,
+        summarySeq: summaryEvent.seq,
+        endSeq: endEvent.seq,
+        summary: summarized.summary,
+        shadowedRange: { start: summarized.start, end: summarized.end },
+        shadowedSeqs: [...summarized.shadowedSeqs],
+        shadowedTokenCount: summarized.shadowedTokenCount,
+      }
+    } catch (error: unknown) {
+      failure = { error, stage: closing ? 'commit' : stage }
+      if (!closing) {
+        closing = true
+        try {
+          session.append('compaction/end', { ...lifecycle, error: errorChain(error) })
+          closed = true
+        } catch (closeError: unknown) {
+          failure = { error: closeError, stage: 'commit' }
+        }
+      }
+    }
+
+    if (closed && options.flush !== undefined) {
+      try {
+        await options.flush()
+      } catch (error: unknown) {
+        flushFailure = error
+      }
+    }
+
+    if (options.owner === null) signal?.throwIfAborted()
+    if (failure !== undefined) {
+      if (options.owner === null) throwManualFailure(failure)
+      throw failure.error
+    }
+    if (flushFailure !== undefined) {
+      throw new ManualCompactionError(
+        'persistence',
+        'manual compaction durability checkpoint failed',
+        { cause: flushFailure },
+      )
+    }
+    if (result === undefined) throw new Error('compaction committed without a result')
+    return result
+  }
+
+  /** Transaction-internal summary call carrying the exact sidechat fork boundary. */
+  async _summarizeForTransaction(
+    input: SummarizationInput,
+    agent: SummarizeAgent,
+    signal?: AbortSignal,
+    forkBoundarySeq?: SessionSeq,
+  ): Promise<SummaryResult> {
+    markSummaryStart(agent.session, this.mode)
+    try {
+      return await this._summarizeEnhanced(input, agent, signal, forkBoundarySeq)
+    } finally {
+      markSummaryEnd(agent.session.id)
+    }
+  }
+
+  /**
+   * Dispatch non-native summarization by orthogonal generator (`agentic` vs `oneshot`).
+   * Agentic runs fall back cleanly to one-shot when sidechat services are
+   * unavailable or no non-empty handoff file was produced.
    */
   async _summarizeEnhanced(
     input: SummarizationInput,
     agent: SummarizeAgent,
     signal?: AbortSignal,
+    forkBoundarySeq?: SessionSeq,
   ): Promise<SummaryResult> {
-    const { target, policy } = this._resolveRoute(agent)
+    const { generator } = resolveModeStrategy(this.snapshot)
+    if (generator === 'agentic') {
+      const agenticResult = await this._summarizeAgentic(agent, signal, forkBoundarySeq)
+      if (agenticResult !== null) return agenticResult
+    }
+    return await this._summarizeOneShot(input, agent, signal)
+  }
+
+  /**
+   * Agentic sidechat summarization (`agentic-handoff`, `agentic-pre-handoff`,
+   * or `custom` with `customGenerator: 'agentic'`).
+   * Returns `null` when sidechat cannot run or produced no verified file so the
+   * caller falls back to one-shot summarization.
+   */
+  async _summarizeAgentic(
+    agent: SummarizeAgent,
+    signal?: AbortSignal,
+    forkBoundarySeq?: SessionSeq,
+  ): Promise<SummaryResult | null> {
+    const { target, policy, followsSessionModel } = this._resolveRoute(agent)
     const maxTokens = policy.maxTokens
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-    const effort = this._resolveEffort(info)
-    const state = collectAuthoritativeState(this.ctx, agent)
-    const instruction = this.mode === 'custom'
-      ? this._customInstruction(input, state, info, maxTokens, agent.session.id, target, policy)
-      : this._chooseInstruction(input, state, info, maxTokens)
+    const effort = this._resolveEffort(info, agent, followsSessionModel)
+
+    const sessionSeq = typeof agent.session.seq === 'number' ? agent.session.seq : 0
+    const boundarySeq =
+      forkBoundarySeq !== undefined
+        ? forkBoundarySeq
+        : sessionSeq > 0
+          ? SessionSeq(sessionSeq - 1)
+          : undefined
+    if (boundarySeq === undefined) return null
+
+    const customState = this.mode === 'custom' ? collectAuthoritativeState(this.ctx, agent) : undefined
+    const instruction = (targetPath: string): string => {
+      if (this.mode === 'custom') {
+        const variables = customPromptVariables(customState, {
+          target,
+          policy: policy as PromptPolicyView,
+          sessionId: agent.session.id,
+          handoffPath: targetPath,
+        })
+        return buildCustomInstruction(this.snapshot.customPrompt, variables)
+      }
+      return agenticHandoffInstruction(targetPath)
+    }
+
+    const agentic = await runAgenticHandoff({
+      ctx: this.ctx,
+      parentAgent: agent,
+      boundarySeq,
+      target,
+      ...(effort === undefined ? {} : { effort }),
+      maxTokens,
+      instruction,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (agentic === null) return null
+
+    assertSummaryNonEmpty(agentic.body)
+    const summary: ContentBlock[] =
+      this.snapshot.summaryImage && SUMMARY_IMAGE_MODES.includes(this.mode)
+        ? await this.summaryImageBlocks(agentic.body, agent, signal)
+        : [{ type: 'text', text: agentic.body }]
+
+    return {
+      summary,
+      rawOutput: [{ type: 'text', text: agentic.body }],
+      provider: target.provider,
+      model: target.model,
+      maxTokens,
+      ...(agentic.usage === undefined ? {} : { usage: agentic.usage }),
+    }
+  }
+
+  /**
+   * One-shot auxiliary `ctx.llm.stream()` summarization (also the fallback path
+   * for agentic modes when no verified handoff file was written).
+   */
+  async _summarizeOneShot(
+    input: SummarizationInput,
+    agent: SummarizeAgent,
+    signal?: AbortSignal,
+  ): Promise<SummaryResult> {
+    const { target, policy, followsSessionModel } = this._resolveRoute(agent)
+    const maxTokens = policy.maxTokens
+    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    const effort = this._resolveEffort(info, agent, followsSessionModel)
+    const instruction =
+      this.mode === 'custom'
+        ? this._customInstruction(
+            input,
+            collectAuthoritativeState(this.ctx, agent),
+            info,
+            maxTokens,
+            agent.session.id,
+            target,
+            policy,
+          )
+        : this._handoffInstruction(input, info, maxTokens)
     const finalMessage: RequestUserInput = deepFreeze({
       role: 'user',
       content: [{ type: 'text', text: instruction }],
@@ -622,41 +1354,20 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     if (contentHasImage(rawOutput)) {
       throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT')
     }
-    const textBlocks = rawOutput.filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+    const textBlocks = rawOutput.filter(
+      (block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text',
+    )
     const text = textBlocks.map((block) => block.text).join('\n')
-    assertSummaryStructure(text, this.mode as EnhancedMode)
+    assertSummaryNonEmpty(text)
 
-    let finalText = text
-    if (this.mode === 'handoff') {
-      const redacted = redactSecrets(text)
-      const createdAt = new Date().toISOString()
-      const written = await writeHandoffFile({
-        sessionId: agent.session.id,
-        createdAt,
-        makeBody: (path: string) =>
-          composeHandoffDocument({
-            body: redacted,
-            path,
-            sessionId: agent.session.id,
-            createdAt,
-          }),
-      })
-      remember(handoffBySession, agent.session.id, { path: written.path, bytes: written.bytes })
-      finalText = written.body
-    }
-
-    // Handoff mode never rasterizes: its checkpoint must stay a verbatim
-    // document in the durable summary. SUMMARY_IMAGE_MODES already excludes it.
-    const summary: ContentBlock[] = this.snapshot.summaryImage && SUMMARY_IMAGE_MODES.includes(this.mode)
-      ? await this.summaryImageBlocks(finalText, agent, signal)
-      : [{ type: 'text', text: finalText }]
+    const summary: ContentBlock[] =
+      this.snapshot.summaryImage && SUMMARY_IMAGE_MODES.includes(this.mode)
+        ? await this.summaryImageBlocks(text, agent, signal)
+        : [{ type: 'text', text }]
 
     return {
       summary,
-      // The provider output is persisted on compaction/summary and rendered by
-      // the trajectory UI. Handoff output must be redacted there too, not only
-      // in the visible checkpoint summary.
-      rawOutput: this.mode === 'handoff' ? redactContentBlocks(rawOutput) : rawOutput,
+      rawOutput,
       llmStreamCall: true,
       provider: target.provider,
       model: target.model,
@@ -667,14 +1378,11 @@ export class BetterCompactEngine extends BasicCompactionEngine {
 
   /**
    * Render the checkpoint as image attachment(s) and cite them in place of the
-   * text block. Fail-closed: a missing attachment store, a renderer failure, and
-   * a storage failure all reject, so a session never silently keeps a text
-   * checkpoint that the operator asked to rasterize.
+   * text block. Supported on all 5 enhanced modes; fail-closed on any error.
    * @param text - final checkpoint text to rasterize.
    * @param agent - owner of the compacted session, named in the page title.
    * @param signal - cancellation forwarded to model-capability resolution.
-   * @returns the caption block, the exact-string list when the checkpoint has
-   *   any, then one image block per rendered page.
+   * @returns the caption block, the exact-string list when present, then image blocks.
    * @throws {LlmError} with code BETTER_COMPACT_IMAGE on any failure.
    */
   async summaryImageBlocks(
@@ -695,8 +1403,6 @@ export class BetterCompactEngine extends BasicCompactionEngine {
       title: `better-compact ${this.mode} checkpoint · ${agent.session.id}`,
     }
     const pages = await imageStep('could not render the summary image checkpoint', async () => {
-      // The face is pinned, not discovered: rendering fails closed until the
-      // operator installs the fixed font, so every device draws the same page.
       const fontPath = await requireFontPath()
       return renderSummaryImages(request, {
         fontPath,
@@ -707,11 +1413,14 @@ export class BetterCompactEngine extends BasicCompactionEngine {
       })
     })
     const refs = await imageStep('could not store the rendered summary image checkpoint', () =>
-      attachments.saveImages(pages.map((page) => ({
-        data: page.data,
-        mediaType: page.mediaType,
-        name: page.name,
-      }))))
+      attachments.saveImages(
+        pages.map((page) => ({
+          data: page.data,
+          mediaType: page.mediaType,
+          name: page.name,
+        })),
+      ),
+    )
     const totalBytes = pages.reduce((total, page) => total + page.data.byteLength, 0)
     const totalPixels = pages.reduce((total, page) => total + page.width * page.height, 0)
     this.ctx.logger.info(
@@ -736,30 +1445,17 @@ export class BetterCompactEngine extends BasicCompactionEngine {
 
   /**
    * Reject a rendered checkpoint the conversation's own model could not read.
-   *
-   * The image blocks land in the compacted session, so the very next request
-   * carries them; an adapter that refuses image input fails that request after
-   * the checkpoint was already committed, which leaves the session unable to
-   * continue. The check therefore uses the conversation target, not the summary
-   * target — and it asks the agent for the *next step's* choice
-   * (`agent.model.current()`), not the last durable request header. During a
-   * model switch the host compacts against a proposed header before that header
-   * is recorded, so the header still names the model being left; validating it
-   * would commit an image-only checkpoint for a text-only destination.
-   * `current()` already falls back from recorded choices to the last request and
-   * then the agent's live options, so the older lookups only cover a host that
-   * exposes no `model` accessor. An undisclosed modality list stays fail-open:
-   * absence means unknown, and aborting compaction over an unknown capability
-   * would be worse than the rendering attempt itself.
+   * Uses the next step's model selection (`agent.model.current()`) when present.
    * @param agent - owner of the compacted session.
    * @param signal - cancellation forwarded to model resolution.
    * @throws {LlmError} with code BETTER_COMPACT_IMAGE when the model is text-only.
    */
   async assertConversationAcceptsImages(agent: Agent, signal?: AbortSignal): Promise<void> {
     const selection = agent.model?.current?.()
-    const conversationTarget = selection !== undefined
-      ? { provider: selection.provider, model: selection.model }
-      : routedTarget(agent.session) ?? routeFromAgentOptions(agent)
+    const conversationTarget =
+      selection !== undefined
+        ? { provider: selection.provider, model: selection.model }
+        : routedTarget(agent.session) ?? routeFromAgentOptions(agent)
     if (conversationTarget === undefined) return
     const { provider, model } = conversationTarget
     const info = await this.ctx.llm.resolveModelInfo(provider, model, signal)
@@ -775,68 +1471,6 @@ export class BetterCompactEngine extends BasicCompactionEngine {
       `the conversation model ${provider}/${model} does not accept image input, so summaryImage cannot be used; turn it off or switch to a vision-capable model`,
       'BETTER_COMPACT_IMAGE' as BuiltinLlmFailureCode,
     )
-  }
-
-  /**
-   * Schedule the one documented continuation after a successful manual handoff.
-   * @param agent - agent whose manual compaction just committed.
-   * @param result - committed compaction result.
-   * @param signal - cancellation scoped to the manual request.
-   */
-  async _maybeContinue(
-    agent: Agent,
-    result: CompactionResult,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const attempt = handoffBySession.get(agent.session.id) ?? null
-    handoffBySession.delete(agent.session.id)
-    if (continuedCompactions.has(result.compactionId)) return
-    const record = (status: 'scheduled' | 'skipped', blockers: readonly string[]): void =>
-      recordContinuationOutcome(agent.session.id, {
-        compactionId: result.compactionId,
-        status,
-        blockers,
-      })
-    if (signal !== undefined && signal.aborted) {
-      record('skipped', ['the manual compaction request was cancelled'])
-      this.ctx.logger.info('better-compact: handoff continuation skipped because the request was cancelled')
-      return
-    }
-    if (this.ctx.get('agents')?.get(agent.id) !== agent) {
-      record('skipped', ['the agent is no longer live'])
-      this.ctx.logger.warn('better-compact: handoff continuation skipped because the agent is no longer live')
-      return
-    }
-    const { blockers } = handoffContinuationBlockers(this.ctx, agent)
-    if (blockers.length > 0) {
-      record('skipped', blockers)
-      this.ctx.logger.info(`better-compact: handoff continuation not scheduled (${blockers.join('; ')}); the handoff checkpoint and file remain available`)
-      return
-    }
-    try {
-      agent.followup(
-        createUserMessage({
-          content: [{ type: 'text', text: continuationText(result, attempt?.path ?? null) }],
-          source: { kind: 'user' },
-        }),
-      )
-      continuedCompactions.add(result.compactionId)
-      while (continuedCompactions.size > 200) {
-        continuedCompactions.delete(continuedCompactions.values().next().value as string)
-      }
-      record('scheduled', [])
-    } catch (error) {
-      record('skipped', [`could not queue the continuation: ${errorChain(error)}`])
-      this.ctx.logger.warn(`better-compact: could not queue the handoff continuation: ${errorChain(error)}`)
-      return
-    }
-    try {
-      await this.ctx.sessions.flush(agent.session)
-    } catch (error) {
-      this.ctx.logger.warn(
-        `better-compact: the handoff continuation was queued but its inbox splice could not be flushed: ${errorChain(error)}; the turn may still start in this process`,
-      )
-    }
   }
 
   /** Test/inspection helper: the mode this exact engine instance holds. */

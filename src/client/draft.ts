@@ -13,7 +13,16 @@
 
 import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
 
-import { MAX_CUSTOM_PROMPT_CHARS, MODES, type ModelRoute } from '../shared/contract.ts'
+import {
+  COMPACTION_GENERATORS,
+  COMPACTION_PLACEMENTS,
+  MAX_CUSTOM_PROMPT_CHARS,
+  MAX_CUSTOM_SUMMARY_PREFIX_CHARS,
+  MODES,
+  type CompactionGenerator,
+  type CompactionPlacement,
+  type ModelRoute,
+} from '../shared/contract.ts'
 import { t } from './locales/index.ts'
 import type { MessageKey } from './locales/zh.ts'
 
@@ -56,6 +65,9 @@ export interface PolicyDraft {
 export interface ConfigDraft {
   mode: string
   customPrompt: string
+  customPlacement: CompactionPlacement
+  customGenerator: CompactionGenerator
+  customSummaryPrefix: string
   provider: string
   model: string
   effort: string
@@ -113,6 +125,10 @@ export const POLICY_NUMBERS: readonly (readonly [PolicyNumberKey, MessageKey, tr
  */
 export const DEFAULT_RETAIN_RATIO = 0.16
 
+/** Custom-mode orthogonal defaults, mirroring `src/config.ts` DEFAULTS. */
+export const DEFAULT_CUSTOM_PLACEMENT: CompactionPlacement = 'handoff'
+export const DEFAULT_CUSTOM_GENERATOR: CompactionGenerator = 'oneshot'
+
 /** Checkpoint image layout defaults, mirroring `src/config.ts` DEFAULTS. */
 export const DEFAULT_SUMMARY_IMAGE_LAYOUT = Object.freeze({
   fontSize: 12,
@@ -160,9 +176,22 @@ export function policyValue(draft: PolicyDraft): Record<string, string | number>
 export function draftFromValue(value: unknown): ConfigDraft {
   const source = (value !== null && typeof value === 'object' ? value : {}) as Record<string, unknown>
   const hasRetainTokens = source.retainTokens !== undefined && source.retainTokens !== null
+  const rawMode = typeof source.mode === 'string' ? source.mode : ''
+  const normalizedMode = rawMode === 'goal' ? 'handoff' : rawMode
+  const customPlacement =
+    typeof source.customPlacement === 'string' && (COMPACTION_PLACEMENTS as readonly string[]).includes(source.customPlacement)
+      ? (source.customPlacement as CompactionPlacement)
+      : DEFAULT_CUSTOM_PLACEMENT
+  const customGenerator =
+    typeof source.customGenerator === 'string' && (COMPACTION_GENERATORS as readonly string[]).includes(source.customGenerator)
+      ? (source.customGenerator as CompactionGenerator)
+      : DEFAULT_CUSTOM_GENERATOR
   return {
-    mode: typeof source.mode === 'string' ? source.mode : '',
+    mode: normalizedMode,
     customPrompt: typeof source.customPrompt === 'string' ? source.customPrompt : '',
+    customPlacement,
+    customGenerator,
+    customSummaryPrefix: typeof source.customSummaryPrefix === 'string' ? source.customSummaryPrefix : '',
     provider: typeof source.summarizationProvider === 'string' ? source.summarizationProvider : '',
     model: typeof source.summarizationModel === 'string' ? source.summarizationModel : '',
     effort: typeof source.reasoningEffort === 'string' ? source.reasoningEffort : '',
@@ -219,6 +248,9 @@ export function validateDraft(draft: ConfigDraft): DraftError[] {
   if (!(MODES as readonly string[]).includes(draft.mode)) add('mode', t('validationMode'))
   if (draft.mode === 'custom' && draft.customPrompt.trim().length === 0) add('customPrompt', t('processpromptEmpty'))
   else if (draft.customPrompt.length > MAX_CUSTOM_PROMPT_CHARS) add('customPrompt', t('processpromptTooLong'))
+  if (!(COMPACTION_PLACEMENTS as readonly string[]).includes(draft.customPlacement)) add('customPlacement', t('validationCustomPlacement'))
+  if (!(COMPACTION_GENERATORS as readonly string[]).includes(draft.customGenerator)) add('customGenerator', t('validationCustomGenerator'))
+  if (draft.customSummaryPrefix.length > MAX_CUSTOM_SUMMARY_PREFIX_CHARS) add('customSummaryPrefix', t('validationCustomSummaryPrefix'))
   const validRatio = (value: string) => value !== '' && Number.isFinite(Number(value)) && Number(value) > 0 && Number(value) < 1
   const validInt = (value: string, min = 0) => value !== '' && Number.isSafeInteger(Number(value)) && Number(value) >= min
   if (!validRatio(draft.thresholdRatio)) add('thresholdRatio', t('validationThreshold'))
@@ -329,6 +361,21 @@ export function buildOps(draft: ConfigDraft, value: unknown): PathOp[] {
   }
   setIfChanged(['mode'], draft.mode, current.mode)
   setIfChanged(['customPrompt'], draft.customPrompt, typeof current.customPrompt === 'string' ? current.customPrompt : '')
+  setIfChanged(
+    ['customPlacement'],
+    draft.customPlacement,
+    typeof current.customPlacement === 'string' ? current.customPlacement : DEFAULT_CUSTOM_PLACEMENT,
+  )
+  setIfChanged(
+    ['customGenerator'],
+    draft.customGenerator,
+    typeof current.customGenerator === 'string' ? current.customGenerator : DEFAULT_CUSTOM_GENERATOR,
+  )
+  setIfChanged(
+    ['customSummaryPrefix'],
+    draft.customSummaryPrefix,
+    typeof current.customSummaryPrefix === 'string' ? current.customSummaryPrefix : '',
+  )
   if (
     draft.provider !== (typeof current.summarizationProvider === 'string' ? current.summarizationProvider : '') ||
     draft.model !== (typeof current.summarizationModel === 'string' ? current.summarizationModel : '')

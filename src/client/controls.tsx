@@ -55,12 +55,12 @@ export function percentOf(value: number | null | undefined, scale: number | null
 
 /** Suffix of a "process…" dictionary key (the process graph vocabulary). */
 export type ProcessTextSuffix =
-  | 'summary' | 'goalSummary' | 'handoffBody' | 'customSummary' | 'fixedPrefix' | 'earlier' | 'recent'
+  | 'fixedPrefix' | 'earlier' | 'recent'
   | 'barFixed' | 'barCompressible' | 'barRetained' | 'barHeadroom' | 'reserve'
   | 'configBudget' | 'currentUsage' | 'effective' | 'retained' | 'triggerHandle' | 'retainHandle'
   | 'unknownBudget' | 'window'
-  | 'capacityTitle' | 'capacityIntro' | 'sessionHelp' | 'auto' | 'triggerHelp' | 'autoOff'
-  | 'before' | 'after' | 'savings' | 'message' | 'summaryBudget' | 'retain' | 'byRatio' | 'fixed' | 'resultHelp'
+  | 'capacityTitle' | 'sessionHelp' | 'auto' | 'triggerHelp' | 'autoOff'
+  | 'message' | 'summaryBudget' | 'retain' | 'byRatio' | 'fixed'
   | 'retainHelp' | 'headroomHelp' | 'headroom' | 'override' | 'tokens'
   | 'promptTitle' | 'promptRequired' | 'promptIntro' | 'promptVariables' | 'promptPlaceholder'
   | 'promptCounter' | 'promptUnknown' | 'promptPrivacy'
@@ -83,18 +83,22 @@ export interface ModeMeta {
 
 export const MODE_META: Readonly<Record<CompactionMode, ModeMeta>> = Object.freeze({
   native: Object.freeze({ labelKey: 'modeNative', effectKey: 'modeNativeEffect', captionKey: 'modeNativeCaption', tagKey: 'modeNativeTag' }),
-  goal: Object.freeze({ labelKey: 'modeGoal', effectKey: 'modeGoalEffect', captionKey: 'modeGoalCaption', tagKey: 'modeGoalTag' }),
   handoff: Object.freeze({ labelKey: 'modeHandoff', effectKey: 'modeHandoffEffect', captionKey: 'modeHandoffCaption', tagKey: 'modeHandoffTag' }),
+  'pre-handoff': Object.freeze({ labelKey: 'modePreHandoff', effectKey: 'modePreHandoffEffect', captionKey: 'modePreHandoffCaption', tagKey: 'modePreHandoffTag' }),
+  'agentic-handoff': Object.freeze({ labelKey: 'modeAgenticHandoff', effectKey: 'modeAgenticHandoffEffect', captionKey: 'modeAgenticHandoffCaption', tagKey: 'modeAgenticHandoffTag' }),
+  'agentic-pre-handoff': Object.freeze({ labelKey: 'modeAgenticPreHandoff', effectKey: 'modeAgenticPreHandoffEffect', captionKey: 'modeAgenticPreHandoffCaption', tagKey: 'modeAgenticPreHandoffTag' }),
   custom: Object.freeze({ labelKey: 'modeCustom', effectKey: 'modeCustomEffect', captionKey: 'modeCustomCaption', tagKey: 'modeCustomTag' }),
 })
 
 /**
  * Look up one mode's metadata for a value that arrived from the Host (a saved
- * config or an inspect record). Unknown modes stay unknown instead of throwing.
+ * config or an inspect record). Legacy `'goal'` maps cleanly to `'handoff'`;
+ * unknown modes stay unknown instead of throwing.
  */
 export function modeMeta(key: string | null | undefined): ModeMeta | undefined {
   if (key === null || key === undefined) return undefined
-  return (MODE_META as Record<string, ModeMeta | undefined>)[key]
+  const normalized = key === 'goal' ? 'handoff' : key
+  return (MODE_META as Record<string, ModeMeta | undefined>)[normalized]
 }
 
 // ── draft budget arithmetic ───────────────────────────────────────────
@@ -510,7 +514,7 @@ export interface ModeCardsProps {
   onChange: (mode: CompactionMode) => void
 }
 
-/** Four selectable mode cards with an accessible radiogroup. */
+/** Six selectable mode cards with an accessible radiogroup. */
 export function ModeCards(props: ModeCardsProps): React.ReactElement {
   const cardRefs = React.useRef<Partial<Record<CompactionMode, HTMLDivElement | null>>>({})
   const focusCard = (mode: CompactionMode): void => {
@@ -526,14 +530,17 @@ export function ModeCards(props: ModeCardsProps): React.ReactElement {
   }
   const move = (delta: number): void => {
     if (props.disabled) return
-    const index = MODES.indexOf(props.value as CompactionMode)
-    choose(MODES[(index + delta + MODES.length) % MODES.length] as CompactionMode)
+    const normalized = props.value === 'goal' ? 'handoff' : props.value
+    const index = MODES.indexOf(normalized as CompactionMode)
+    const base = index < 0 ? 0 : index
+    choose(MODES[(base + delta + MODES.length) % MODES.length] as CompactionMode)
   }
+  const selectedMode = props.value === 'goal' ? 'handoff' : props.value
   return (
     <div className="dsh-bc-strategy">
-      <div className="dsh-bc-modes dsh-bc-modes-4" role="radiogroup" aria-label={t('modeGroup')} data-bc="mode-cards">
+      <div className="dsh-bc-modes dsh-bc-modes-6" role="radiogroup" aria-label={t('modeGroup')} data-bc="mode-cards">
         {MODES.map((mode) => (
-          <ModeCard key={mode} mode={mode} selected={props.value === mode} disabled={props.disabled}
+          <ModeCard key={mode} mode={mode} selected={selectedMode === mode} disabled={props.disabled}
             onSelect={choose} onMove={move} onMoveTo={(index) => choose(MODES[index] as CompactionMode)}
             cardRef={(node) => { cardRefs.current[mode] = node }} />
         ))}

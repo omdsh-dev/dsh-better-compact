@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   collectAuthoritativeState,
-  handoffContinuationBlockers,
   readRunningChildren,
   readRunningJobs,
 } from '../src/state.ts'
@@ -206,7 +205,6 @@ test('authoritative projection failure cannot masquerade as no pending work', ()
     },
   })
   assert.throws(() => collectAuthoritativeState(ctx, fakeAgent()), /projection unavailable/)
-  assert.throws(() => handoffContinuationBlockers(ctx, fakeAgent()), /projection unavailable/)
 })
 
 test('readRunningChildren follows parentSession lineage and running status', () => {
@@ -238,164 +236,4 @@ test('readRunningJobs filters by owner and live status', () => {
     },
   })
   assert.deepEqual(readRunningJobs(ctx, agent).map((job) => job.id), ['a', 'b'])
-})
-
-test('handoffContinuationBlockers allows an idle, quiet agent — including open Timeline discussion or single blocked task', () => {
-  const agent = fakeAgent()
-  const ctx = fakeCtx({
-    agents: { list: () => [agent] },
-    sessionProjections: {
-      getProjections: () => ({
-        values: {
-          timeline: {
-            activeTreeId: 'tree-1',
-            trees: [
-              {
-                id: 'tree-1',
-                title: 'Active work',
-                tasks: [
-                  { id: 't-1', parent: null, title: 'Blocked leaf', status: 'blocked', done: [0, 1] },
-                  { id: 't-2', parent: null, title: 'Active leaf', status: 'active', done: [0, 1] },
-                ],
-              },
-            ],
-            annotations: [
-              {
-                id: 'ann-1',
-                target: { kind: 'tree', tree: 'tree-1' },
-                text: 'User left feedback for the agent to read',
-                reply: null,
-              },
-            ],
-            error: null,
-          },
-        },
-      }),
-    },
-  })
-  assert.deepEqual(handoffContinuationBlockers(ctx, agent).blockers, [])
-})
-
-test('handoffContinuationBlockers refuses every documented unsafe state including Timeline pause states', () => {
-  const base = fakeAgent()
-  const cases: Array<{ name: string; agent: AgentView; services: Record<string, unknown>; expected: RegExp }> = [
-    {
-      name: 'running',
-      agent: { ...base, status: 'running' },
-      services: { agents: { list: () => [] } },
-      expected: /not idle/,
-    },
-    {
-      name: 'queued input',
-      agent: { ...base, inbox: { nextTurn: [{}], nextStep: [] } },
-      services: { agents: { list: () => [] } },
-      expected: /queued input/,
-    },
-    {
-      name: 'paused goal',
-      agent: base,
-      services: {
-        agents: { list: () => [] },
-        goals: {
-          get: () => ({ objective: 'x', phase: 'paused', roundsStarted: 1, maxGoalRounds: 2 }),
-        },
-      },
-      expected: /goal is paused/,
-    },
-    {
-      name: 'pending timeline pause request',
-      agent: base,
-      services: {
-        agents: { list: () => [] },
-        sessionProjections: {
-          getProjections: () => ({
-            values: {
-              timeline: {
-                activeTreeId: 'tree-1',
-                trees: [{ id: 'tree-1', title: 'Plan', tasks: [{ id: 't-1', parent: null, title: 'A', status: 'active' }] }],
-                annotations: [
-                  {
-                    id: 'ann-pause',
-                    target: { kind: 'tree', tree: 'tree-1' },
-                    text: 'Pause',
-                    reply: null,
-                    control: { action: 'pause', outcome: null },
-                  },
-                ],
-                error: null,
-              },
-            },
-          }),
-        },
-      },
-      expected: /Timeline pause request is pending/,
-    },
-    {
-      name: 'paused active timeline tree',
-      agent: base,
-      services: {
-        agents: { list: () => [] },
-        sessionProjections: {
-          getProjections: () => ({
-            values: {
-              timeline: {
-                activeTreeId: 'tree-1',
-                trees: [
-                  {
-                    id: 'tree-1',
-                    title: 'Paused plan',
-                    tasks: [
-                      { id: 't-1', parent: null, title: 'Done', status: 'done' },
-                      { id: 't-2', parent: null, title: 'Paused', status: 'paused' },
-                    ],
-                  },
-                ],
-                annotations: [],
-                error: null,
-              },
-            },
-          }),
-        },
-      },
-      expected: /active Timeline task tree is paused/,
-    },
-    {
-      name: 'pending question',
-      agent: base,
-      services: {
-        agents: { list: () => [] },
-        sessionProjections: {
-          getProjections: () => ({
-            values: {
-              userQuestions: { active: [{ callId: 'c', state: 'open', questions: [] }] },
-            },
-          }),
-        },
-      },
-      expected: /question is still pending/,
-    },
-    {
-      name: 'running job',
-      agent: base,
-      services: {
-        agents: { list: () => [] },
-        jobs: { list: () => [{ id: 'j', owner: base.id, status: 'running', kind: 'bash', label: 'x' }] },
-      },
-      expected: /background job/,
-    },
-    {
-      name: 'running child',
-      agent: base,
-      services: {
-        agents: {
-          list: () => [base, fakeAgent({ id: 'child', status: 'running', parentSession: base.id })],
-        },
-      },
-      expected: /child agent is still running/,
-    },
-  ]
-  for (const item of cases) {
-    const ctx = fakeCtx(item.services)
-    assert.match(handoffContinuationBlockers(ctx, item.agent).blockers.join('; '), item.expected, item.name)
-  }
 })

@@ -31,7 +31,7 @@ const { render, act } = await import('@testing-library/react')
 const { BetterCompactConfigEntry } = await import('../src/client/index.tsx')
 
 const value = {
-  mode: 'goal',
+  mode: 'handoff',
   auto: true,
   thresholdRatio: 0.8,
   headroomTokens: 100,
@@ -42,6 +42,9 @@ const value = {
   summarizationModel: '',
   reasoningEffort: '',
   customPrompt: '',
+  customPlacement: 'handoff',
+  customGenerator: 'oneshot',
+  customSummaryPrefix: '',
   cachePriority: false,
   compactionRetries: 1,
   maxOverflowRetries: 1,
@@ -142,16 +145,24 @@ test('the last compaction record renders each measured field and the persistence
   assert.match(ui.text(record), /已完成 · 手动/)
   const rows = Array.from(record.querySelectorAll('.dsh-bc-row')).map((row) => row.textContent)
   assert.ok(rows.some((row) => String(row).includes('1.2 s')), 'duration is rendered')
-  assert.ok(rows.some((row) => String(row).includes('文件交接')), 'strategy is localized')
+  assert.ok(rows.some((row) => String(row).includes('交接摘要')), 'strategy is localized')
   assert.ok(rows.some((row) => String(row).includes('600 tokens')), 'replaced messages are rendered')
   assert.ok(rows.some((row) => String(row).includes('200 tokens')), 'summary estimate is rendered')
   assert.equal(ui.countBy('persistence-error'), 0)
   ui.dispose()
 
+  const agentic = await mount(payload({
+    lastCompaction: { id: 'c1b', trigger: 'automatic', status: 'completed', mode: 'agentic-pre-handoff', beforeTokens: 600, afterTokens: 200, durationMs: 900, cacheReadTokens: null, cacheWriteTokens: null, error: null },
+  }))
+  const agenticRows = Array.from(agentic.by('last-compaction').querySelectorAll('.dsh-bc-row')).map((row) => row.textContent)
+  assert.ok(agenticRows.some((row) => String(row).includes('Agentic 前置')), 'agentic strategy is localized')
+  agentic.dispose()
+
   const failed = await mount(payload({
     lastCompaction: { id: 'c2', trigger: 'automatic', status: 'persistence-error', mode: 'goal', beforeTokens: 500, afterTokens: null, durationMs: 900, cacheReadTokens: null, cacheWriteTokens: null, error: 'disk full' },
   }))
   assert.match(failed.text(failed.by('persistence-error')), /摘要可能已写入，但会话保存失败/)
+  assert.match(failed.text(failed.by('last-compaction')), /交接摘要/, 'legacy goal record maps cleanly to handoff label')
   assert.match(failed.text(failed.by('last-compaction')), /disk full/)
   failed.dispose()
 })

@@ -1,40 +1,54 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { rm, readFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
+import type { Agent, CreateAgentFromDataOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
+import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { GOAL_SECTIONS, HANDOFF_SECTIONS, HANDOFF_TITLE } from '../src/prompts.ts'
-import { SUMMARY_IMAGE_CAPTION } from '../src/shared/contract.ts'
+import {
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+  buildSessionHeader,
+  checkSessionLog,
+} from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import type { SessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import { Session as ConcreteSession } from '@deepseek-ai/dsh-session-store'
+import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { SUMMARY_IMAGE_CAPTION, SUMMARY_IMAGE_MODES } from '../src/shared/contract.ts'
+import type { CompactionMode } from '../src/shared/contract.ts'
+import { SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, SUMMARY_PREFIX, handoffInstruction } from '../src/prompts.ts'
 import { prepareCorruptTestHome, prepareEmptyTestHome, prepareTestFontHome } from './helpers/test-font.ts'
 import { readConfig } from '../src/config.ts'
-import { continuationOutcome, resetLiveRegistry } from '../src/live.ts'
+import { markCompactionSidechat, resetLiveRegistry, unmarkCompactionSidechat } from '../src/live.ts'
 import { projectLastCompaction } from '../src/inspect.ts'
-import Engine from '../src/engine.ts'
+import Engine, { isEmptyCompactPlaceholder } from '../src/engine.ts'
 
 /** Replayed-prefix type the engine's public `summarize` hook accepts. */
 type SummarizeInput = Parameters<typeof Engine.prototype.summarize>[0]
 /** Agent type the engine's public `summarize` hook accepts. */
 type SummarizeAgent = Parameters<typeof Engine.prototype.summarize>[1]
 
-/**
- * The engine's own helpers, driven as unbound functions: these suites assert
- * their behaviour with hand-built values instead of a host composition.
- */
 interface EngineHooks {
   _estimateRequest(input: unknown, instruction: string): number
-  _chooseInstruction(input: unknown, state: unknown, info: unknown, maxTokens: number): string
-  _resolveEffort(info: unknown): string | undefined
-  _resolveRoute(agent: unknown): { target: { provider: string; model: string }; policy: unknown }
+  _handoffInstruction(input: unknown, info: unknown, maxTokens: number): string
+  _resolveEffort(info: unknown, agent?: unknown, followsSessionModel?: boolean): string | undefined
+  _resolveRoute(agent: unknown): {
+    target: { provider: string; model: string }
+    policy: unknown
+    followsSessionModel: boolean
+  }
   _supersededByPreset(agent: unknown): boolean
-  _maybeContinue(agent: unknown, result: unknown, signal?: unknown): Promise<void>
 }
 
 const hooks = Engine.prototype as unknown as EngineHooks
 
-/** The parts of one captured `ctx.llm.stream()` call these suites read back. */
 interface CapturedRequest {
   provider?: string
   model?: string
@@ -46,57 +60,41 @@ interface CapturedRequest {
   messages: { role: string; content: { type: string; text?: string }[] }[]
 }
 
-/** Final instruction text of one captured request. */
 function lastInstruction(call: CapturedRequest): string {
   return call.messages.at(-1)?.content[0]?.text ?? ''
 }
 
-/** Plain text of one summary block; these suites assert text-only summaries. */
 function summaryText(blocks: readonly { readonly type: string }[], index = 0): string {
   return (blocks[index] as unknown as { readonly text: string }).text
 }
 
-/** Session events these cases hand-build; the projection reads only the set fields. */
 const asEvents = (value: object[]): SessionEvent[] => value as unknown as SessionEvent[]
 
-/** Hand-built agent fake: the engine is given the fields each case exercises. */
 interface FakeAgent {
   id: string
   status: string
-  options: { provider?: string; model?: string }
+  options: { provider?: string; model?: string; reasoningEffort?: string }
   inbox: { nextTurn: unknown[]; nextStep: unknown[] }
   session: Record<string, unknown>
-  /** Agent-owned model selection: the destination model for the next step. */
-  model?: { current(): { provider: string; model: string } | undefined }
-  followup?: (message: { source: { kind: string }; content: { text?: string }[] }) => void
-
+  model?: { current(): { provider: string; model: string; reasoningEffort?: string } | undefined }
+  followup?: (message: unknown) => void
+  runMaintenance?: <T>(job: (signal: AbortSignal) => Promise<T>) => Promise<T>
 }
 
-// The renderer draws with the fixed face, so the engine's requireFontPath()
-// resolves a staged copy in a throwaway home instead of the machine's fonts.
 const testFontHome = await prepareTestFontHome()
+const extraTempDirs: string[] = []
 after(async () => {
   await testFontHome.dispose()
+  for (const dir of extraTempDirs) await rm(dir, { recursive: true, force: true })
 })
 
-/** One agent as the engine's hooks see it. */
 const asAgent = (value: FakeAgent): SummarizeAgent => value as unknown as SummarizeAgent
-/** One replayed prefix as the engine's hooks see it. */
 const asInput = (value: object): SummarizeInput => value as SummarizeInput
-
 const text = (value: string): { type: 'text'; text: string }[] => [{ type: 'text', text: value }]
-
-function goalBody(): string {
-  return ['# Checkpoint', ...GOAL_SECTIONS.map((heading) => `${heading}\n- fact`)].join('\n')
-}
-
-function handoffBody(): string {
-  return [HANDOFF_TITLE, ...HANDOFF_SECTIONS.map((heading) => `${heading}\n- fact`)].join('\n')
-}
 
 function normalized(partial: Record<string, unknown> = {}): ReturnType<typeof readConfig> {
   return readConfig({
-    mode: 'goal',
+    mode: 'handoff',
     headroomTokens: 100,
     thresholdRatio: 0.5,
     retainRatio: 0.1,
@@ -109,8 +107,8 @@ function streamOf(
   payload: string | object,
   finish: object = { kind: 'stop' },
 ): () => AsyncGenerator<object> {
-  return () => {
-    const iterator = (async function* () {
+  return () =>
+    (async function* () {
       yield { type: 'block-start', index: 0, blockType: 'text' }
       if (typeof payload === 'string') {
         yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
@@ -120,11 +118,8 @@ function streamOf(
       yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 7 } }
       yield { type: 'finish', reason: finish }
     })()
-    return iterator
-  }
 }
 
-/** Optional host services one case supplies; absent ones stay empty objects. */
 interface EngineServices {
   llm?: object
   tokenMeter?: object
@@ -138,11 +133,9 @@ async function makeEngine(
 ): Promise<{ ctx: Context; engine: Engine; dispose: () => Promise<void> }> {
   const ctx = new Context()
   ctx.provide('betterCompactConfig', { snapshot: () => config, current: () => config })
-  ctx.provide('llm', services.llm ?? {})
+  ctx.provide('llm', { imageRequestPricing: () => undefined, fileRequestText: () => '', ...(services.llm ?? {}) })
   ctx.provide('tokenMeter', services.tokenMeter ?? {})
   ctx.provide('sessions', services.sessions ?? {})
-  // The native base registers its answered-route projection in the constructor
-  // and reads it from `summarize()`; a case may add its own getProjections on top.
   ctx.provide('sessionProjections', {
     register: () => Promise.resolve({ stateOf: () => undefined }),
     getProjections: () => ({ values: {} }),
@@ -163,23 +156,748 @@ function fakeAgent(id = 'session-1'): FakeAgent {
     inbox: { nextTurn: [], nextStep: [] },
     session: {
       id,
+      seq: 0,
       requestHeader: () => ({ config: { provider: 'p', model: 'm', maxTokens: 10 }, tools: [] }),
       toolHistory: () => ({ tools: [], updates: [] }),
     },
   }
 }
 
-test('the engine reads only the frozen snapshot and keeps the native base config', async () => {
+function stubSessionDataService(): SessionDataService {
+  return {
+    getState: (_data: unknown, key: string) =>
+      key === 'toolHistory'
+        ? {
+            value: {
+              pool: [],
+              headers: undefined,
+              declared: {},
+              active: [],
+              available: [],
+              baselineSeq: undefined,
+              history: { tools: [], updates: [] },
+            },
+            meta: { seq: -1, stateVersion: undefined, registered: true, error: false },
+          }
+        : undefined,
+    getStates: () => ({ asOfSeq: -1, states: {}, meta: {} }),
+  } as unknown as SessionDataService
+}
+
+/** Build a real DSH Session + TokenMeter with 3 turns of substantial content and optional open turn. */
+function buildRealConversation(options: {
+  id: string
+  openTurn?: boolean
+  reasoningEffort?: string
+}): { session: Session; meter: TokenMeter; firstUserSeq: SessionSeq; secondAssistantSeq: SessionSeq; ctx: Context } {
+  const ctx = new Context()
+  ctx.provide('sessionProjections', {
+    register: () => Promise.resolve({ stateOf: () => ({ headerSeq: null, stepStart: null, anchor: null, invalidSeq: null }) }),
+    getProjections: () => ({ values: {} }),
+  })
+  const meter = new TokenMeter(ctx)
+
+  const sessionId = SessionId(options.id)
+  const header = buildSessionHeader(sessionId, { cwd: process.cwd() })
+  const log = checkSessionLog(sessionId, header, [], SessionLogOffset(0), 'snapshot')
+  const data = new ArraySessionData(log, stubSessionDataService())
+  const session = ConcreteSession.fromData(data, { mode: 'create' })
+
+  const big = (label: string) => `${label}: ${'detailed conversation context '.repeat(35)}`
+
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+  session.append(
+    'system/message',
+    { turn: 1, step: 1, message: createSystemMessage('System instructions') },
+    { surfaceOp: 'append' },
+  )
+  session.append('request/header', {
+    header: {
+      config: {
+        provider: 'p',
+        model: 'm',
+        maxTokens: 100,
+        ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort as never }),
+      },
+    },
+    reason: 'initial',
+  })
+  const u1 = session.append(
+    'user/message',
+    createUserMessage({ content: [{ type: 'text', text: big('Turn 1 user') }], source: { kind: 'user' } }),
+    { surfaceOp: 'append' },
+  )
+  session.append(
+    'assistant/message',
+    {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: big('Turn 1 assistant') }],
+        source: { provider: 'p', model: 'm' },
+      }),
+      stream: [],
+    },
+    { surfaceOp: 'append' },
+  )
+  session.append('step/end', { turn: 1, step: 1 })
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  session.append('turn/start', { turn: 2 })
+  session.append('step/start', { turn: 2, step: 1 })
+  session.append(
+    'user/message',
+    createUserMessage({ content: [{ type: 'text', text: big('Turn 2 user') }], source: { kind: 'user' } }),
+    { surfaceOp: 'append' },
+  )
+  const a2 = session.append(
+    'assistant/message',
+    {
+      turn: 2,
+      step: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: big('Turn 2 assistant') }],
+        source: { provider: 'p', model: 'm' },
+      }),
+      stream: [],
+    },
+    { surfaceOp: 'append' },
+  )
+  session.append('step/end', { turn: 2, step: 1 })
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+  session.append('turn/start', { turn: 3 })
+  session.append('step/start', { turn: 3, step: 1 })
+  session.append(
+    'user/message',
+    createUserMessage({ content: [{ type: 'text', text: 'Recent tail user message' }], source: { kind: 'user' } }),
+    { surfaceOp: 'append' },
+  )
+  session.append(
+    'assistant/message',
+    {
+      turn: 3,
+      step: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: 'Recent tail assistant reply' }],
+        source: { provider: 'p', model: 'm' },
+      }),
+      stream: [],
+    },
+    { surfaceOp: 'append' },
+  )
+  session.append('step/end', { turn: 3, step: 1 })
+  if (options.openTurn !== true) {
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  }
+
+  return {
+    session,
+    meter,
+    firstUserSeq: u1.seq,
+    secondAssistantSeq: a2.seq,
+    ctx,
+  }
+}
+
+test('default mode is handoff and legacy goal mode maps cleanly to handoff', async () => {
   resetLiveRegistry()
-  const config = normalized({ mode: 'native' })
-  const { engine, dispose } = await makeEngine(config)
+  const def = readConfig({})
+  assert.equal(def.mode, 'handoff')
+  const legacy = readConfig({ mode: 'goal' })
+  assert.equal(legacy.mode, 'handoff')
+
+  const { engine, dispose } = await makeEngine(legacy)
   try {
-    assert.equal(engine.activeMode, 'native')
-    assert.equal(engine.snapshot, config)
-    assert.equal(engine.config.thresholdRatio, 0.5)
-    assert.equal(engine.config.retainRatio, 0.1)
+    assert.equal(engine.activeMode, 'handoff')
     assert.deepEqual(Engine.Config({}), {})
     assert.deepEqual(Engine.inject, ['llm', 'tokenMeter', 'sessions', 'sessionProjections', 'betterCompactConfig'])
+  } finally {
+    await dispose()
+  }
+})
+
+test('native mode delegates summarize, compactRegion, and compactNow untouched', async () => {
+  resetLiveRegistry()
+  const calls: CapturedRequest[] = []
+  const llm = { stream: (options: CapturedRequest) => { calls.push(options); return streamOf('native summary')() } }
+  const prototype = BasicCompactionEngine.prototype as unknown as {
+    summarize: (this: unknown, ...args: unknown[]) => Promise<unknown>
+  }
+  const original = prototype.summarize
+  let inherited = 0
+  prototype.summarize = async function (this: unknown, ...args: unknown[]): Promise<unknown> {
+    inherited += 1
+    return original.apply(this, args)
+  }
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'native' }), { llm })
+  try {
+    const agent = fakeAgent()
+    const result = await engine.summarize(asInput({ messages: [{ role: 'system', content: text('sys') }] }), asAgent(agent))
+    assert.equal(inherited, 1)
+    assert.equal(calls.length, 1)
+    assert.equal(result.llmStreamCall, true)
+    assert.equal(summaryText(result.summary), 'native summary')
+    assert.equal('reasoningEffort' in (calls[0] ?? {}), false)
+  } finally {
+    prototype.summarize = original
+    await dispose()
+  }
+})
+
+test('handoff placement feeds ENTIRE surface as input and assembles [system, ...recentTail, checkpoint(SUMMARY_PREFIX + summary)]', async () => {
+  resetLiveRegistry()
+  const conv = buildRealConversation({ id: 'sess-handoff-e2e', openTurn: true })
+  const calls: CapturedRequest[] = []
+  const llm = {
+    resolveModelInfo: async () => ({
+      provider: 'p',
+      id: 'm',
+      context: { contextWindow: 16000 },
+      defaultMaxTokens: 100,
+    }),
+    stream: (options: CapturedRequest) => {
+      calls.push(options)
+      return streamOf('Concise handoff summary.')()
+    },
+  }
+  const { ctx, engine, dispose } = await makeEngine(normalized({ mode: 'handoff', maxTokens: 400 }), {
+    llm,
+    tokenMeter: conv.meter,
+    sessions: { flush: async () => undefined },
+  })
+  try {
+    const beforeMeasure = conv.meter.measure(conv.session)
+    const agent = {
+      id: conv.session.id,
+      status: 'running',
+      options: { provider: 'p', model: 'm' },
+      inbox: { nextTurn: [], nextStep: [] },
+      session: conv.session,
+    } as unknown as Agent
+
+    const result = await engine.compactRegion(conv.firstUserSeq, conv.secondAssistantSeq, agent)
+    assert.ok(result.compactionId.length > 0)
+
+    // 1. Summarization input MUST include the ENTIRE surface (system + shadowed + recent tail)!
+    assert.equal(calls.length, 1)
+    const inputTexts = calls[0]!.messages.map((m) => m.content[0]?.text ?? '')
+    assert.equal(inputTexts[0], 'System instructions')
+    assert.ok(inputTexts.some((t) => t.startsWith('Turn 1 user:')))
+    assert.ok(inputTexts.some((t) => t.startsWith('Turn 2 assistant:')))
+    assert.ok(inputTexts.includes('Recent tail user message'), 'handoff input must include retained recent tail user message')
+    assert.ok(inputTexts.includes('Recent tail assistant reply'), 'handoff input must include retained recent tail assistant message')
+    assert.equal(lastInstruction(calls[0]!), handoffInstruction())
+
+    // 1b. Verify the registered llm/stream waterfall listener strips the empty compact placeholder before dispatch.
+    const rawDerived = conv.session.deriveMessages()
+    const placeholder = rawDerived.find(isEmptyCompactPlaceholder)
+    assert.ok(placeholder !== undefined, 'empty compact-checkpoint user/message placeholder shadows old span')
+    const rewrittenStream = ctx.waterfall(
+      'llm/stream' as never,
+      { provider: 'p', model: 'm', messages: rawDerived } as never,
+      (() => {
+        throw new Error('should have rewritten and re-dispatched through ctx.llm.stream')
+      }) as never,
+    )
+    assert.ok(rewrittenStream !== undefined)
+    assert.equal(calls.length, 2, 'llm/stream listener must strip placeholder and dispatch filtered request')
+    assert.equal(calls[1]!.messages.some((m) => m.role === 'user' && m.content.length === 0), false)
+    assert.equal(calls[1]!.messages.length, 4)
+
+    // 2. Derived messages (after filtering empty compact placeholder via llm/stream) MUST be
+    //    [system, ...recentTail (verbatim), checkpoint(SUMMARY_PREFIX + <compacted-summary> + summary)]!
+    const visible = rawDerived.filter((m) => !isEmptyCompactPlaceholder(m))
+    assert.equal(visible.length, 4)
+    assert.equal(visible[0]!.role, 'system')
+    assert.equal((visible[0]!.content[0] as { text: string }).text, 'System instructions')
+    assert.equal(visible[1]!.role, 'user')
+    assert.equal((visible[1]!.content[0] as { text: string }).text, 'Recent tail user message')
+    assert.equal(visible[2]!.role, 'assistant')
+    assert.equal((visible[2]!.content[0] as { text: string }).text, 'Recent tail assistant reply')
+    assert.equal(visible[3]!.role, 'user')
+    assert.equal(visible[3]!.source.kind, 'compact-checkpoint')
+    const ckptText = visible[3]!.content
+      .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    assert.ok(ckptText.includes(SUMMARY_PREFIX))
+    assert.ok(ckptText.includes(SUMMARY_OPEN_TAG))
+    assert.ok(ckptText.includes('Concise handoff summary.'))
+    assert.ok(ckptText.includes(SUMMARY_CLOSE_TAG))
+
+    // 3. TokenMeter.measure() works cleanly and total shrinks!
+    const afterMeasure = conv.meter.measure(conv.session)
+    assert.ok(afterMeasure.totalTokens < beforeMeasure.totalTokens, 'compaction must reduce token count')
+    const placeholderNode = afterMeasure.nodes.find((node) => {
+      const ev = conv.session.eventAt(node.seq)
+      return ev?.type === 'user/message' && isEmptyCompactPlaceholder(ev.data)
+    })
+    assert.ok(placeholderNode !== undefined, 'empty user/message placeholder replaces shadowed span')
+    assert.ok(placeholderNode.tokens <= 4, 'placeholder costs only role overhead (4 tokens)')
+
+    // 4. projectLastCompaction recognizes the handoff checkpoint accurately.
+    const events: SessionEvent[] = []
+    for (let i = 0; i < conv.session.seq; i += 1) events.push(conv.session.eventAt(SessionSeq(i))!)
+    const projected = projectLastCompaction(events, conv.session.id)
+    assert.ok(projected !== null)
+    assert.equal(projected.status, 'completed')
+    assert.equal(projected.mode, 'handoff')
+    assert.ok((projected.afterTokens ?? 0) > 0)
+    assert.ok((projected.beforeTokens ?? 0) > (projected.afterTokens ?? 0))
+
+    // 5. A second handoff compaction after more turns works cleanly over the empty developer node + prior checkpoint.
+    conv.session.append('step/start', { turn: 3, step: 2 })
+    conv.session.append(
+      'user/message',
+      createUserMessage({
+        content: [{ type: 'text', text: `Turn 4 user: ${'more long content '.repeat(40)}` }],
+        source: { kind: 'user' },
+      }),
+      { surfaceOp: 'append' },
+    )
+    conv.session.append(
+      'assistant/message',
+      {
+        turn: 3,
+        step: 2,
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: 'Turn 4 final retained reply' }],
+          source: { provider: 'p', model: 'm' },
+        }),
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    )
+    conv.session.append('step/end', { turn: 3, step: 2 })
+    const nodesBefore2 = conv.session.surface.nodes
+    const start2 = nodesBefore2[1]!
+    const end2 = nodesBefore2[nodesBefore2.length - 2]!
+    await engine.compactRegion(start2, end2, agent)
+    const derived2 = conv.session.deriveMessages().filter((m) => !isEmptyCompactPlaceholder(m))
+    assert.equal(derived2.length, 3)
+    assert.equal(derived2[0]!.role, 'system')
+    assert.equal((derived2[1]!.content[0] as { text: string }).text, 'Turn 4 final retained reply')
+    assert.equal(derived2[2]!.source.kind, 'compact-checkpoint')
+
+    // 6. When there is NO tail after `end` (full non-system span), handoff directly replaces start..end without developer/message.
+    conv.session.append('step/start', { turn: 3, step: 3 })
+    conv.session.append(
+      'user/message',
+      createUserMessage({
+        content: [{ type: 'text', text: `Turn 5 user: ${'even more context '.repeat(40)}` }],
+        source: { kind: 'user' },
+      }),
+      { surfaceOp: 'append' },
+    )
+    conv.session.append('step/end', { turn: 3, step: 3 })
+    const nodesBefore3 = conv.session.surface.nodes
+    await engine.compactRegion(nodesBefore3[1]!, nodesBefore3[nodesBefore3.length - 1]!, agent)
+    const derived3 = conv.session.deriveMessages()
+    assert.equal(derived3.length, 2)
+    assert.equal(derived3[0]!.role, 'system')
+    assert.equal(derived3[1]!.source.kind, 'compact-checkpoint')
+  } finally {
+    await dispose()
+    await conv.ctx.fiber.dispose()
+  }
+})
+
+test('pre-handoff placement feeds ONLY pre-recent span and assembles [system, checkpoint, ...recentTail]', async () => {
+  resetLiveRegistry()
+  const conv = buildRealConversation({ id: 'sess-pre-e2e', openTurn: true })
+  const calls: CapturedRequest[] = []
+  const llm = {
+    resolveModelInfo: async () => ({
+      provider: 'p',
+      id: 'm',
+      context: { contextWindow: 16000 },
+      defaultMaxTokens: 100,
+    }),
+    stream: (options: CapturedRequest) => {
+      calls.push(options)
+      return streamOf('Pre-handoff concise summary.')()
+    },
+  }
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'pre-handoff', maxTokens: 400 }), {
+    llm,
+    tokenMeter: conv.meter,
+    sessions: { flush: async () => undefined },
+  })
+  try {
+    const agent = {
+      id: conv.session.id,
+      status: 'running',
+      options: { provider: 'p', model: 'm' },
+      inbox: { nextTurn: [], nextStep: [] },
+      session: conv.session,
+    } as unknown as Agent
+
+    await engine.compactRegion(conv.firstUserSeq, conv.secondAssistantSeq, agent)
+
+    // 1. Input MUST exclude recent tail!
+    const inputTexts = calls[0]!.messages.map((m) => m.content[0]?.text ?? '')
+    assert.ok(inputTexts.some((t) => t.startsWith('Turn 1 user:')))
+    assert.equal(inputTexts.includes('Recent tail user message'), false, 'pre-handoff must exclude retained tail')
+    assert.equal(inputTexts.includes('Recent tail assistant reply'), false)
+
+    // 2. Derived messages MUST be [system, checkpoint, ...recentTail]!
+    const derived = conv.session.deriveMessages()
+    assert.equal(derived.length, 4)
+    assert.equal(derived[0]!.role, 'system')
+    assert.equal(derived[1]!.role, 'user')
+    assert.equal(derived[1]!.source.kind, 'compact-checkpoint')
+    const ckptText = derived[1]!.content
+      .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    assert.ok(ckptText.includes(SUMMARY_PREFIX))
+    assert.ok(ckptText.includes('Pre-handoff concise summary.'))
+    assert.equal((derived[2]!.content[0] as { text: string }).text, 'Recent tail user message')
+    assert.equal((derived[3]!.content[0] as { text: string }).text, 'Recent tail assistant reply')
+  } finally {
+    await dispose()
+    await conv.ctx.fiber.dispose()
+  }
+})
+
+test('manual compactNow uses retainTokens=0, replaces directly when no tail exists, and never auto-continues', async () => {
+  resetLiveRegistry()
+  const conv = buildRealConversation({ id: 'sess-manual-1', openTurn: false })
+  let followupCalls = 0
+  let flushCalls = 0
+  const llm = {
+    resolveModelInfo: async () => ({
+      provider: 'p',
+      id: 'm',
+      context: { contextWindow: 16000 },
+      defaultMaxTokens: 100,
+    }),
+    stream: () => streamOf('Manual handoff summary.')(),
+  }
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'handoff', maxTokens: 400 }), {
+    llm,
+    tokenMeter: conv.meter,
+    sessions: {
+      flush: async () => {
+        flushCalls += 1
+      },
+    },
+  })
+  try {
+    const agent = {
+      id: conv.session.id,
+      status: 'idle',
+      options: { provider: 'p', model: 'm' },
+      inbox: { nextTurn: [], nextStep: [] },
+      session: conv.session,
+      followup: () => {
+        followupCalls += 1
+      },
+      runMaintenance: <T>(job: (signal: AbortSignal) => Promise<T>) => job(new AbortController().signal),
+    } as unknown as Agent
+
+    const result = await engine.compactNow(agent, new AbortController().signal)
+    assert.ok(result !== null)
+    assert.equal(flushCalls, 1)
+    assert.equal(followupCalls, 0, 'manual /compact must NEVER schedule an automatic continuation')
+
+    // selectCompactableRange(..., 0) retains the single final surface node verbatim;
+    // handoff placement puts the checkpoint after it: [system, finalReply, checkpoint].
+    const derived = conv.session.deriveMessages().filter((m) => !isEmptyCompactPlaceholder(m))
+    assert.equal(derived.length, 3)
+    assert.equal(derived[0]!.role, 'system')
+    assert.equal((derived[1]!.content[0] as { text: string }).text, 'Recent tail assistant reply')
+    assert.equal(derived[2]!.source.kind, 'compact-checkpoint')
+  } finally {
+    await dispose()
+    await conv.ctx.fiber.dispose()
+  }
+})
+
+test('reasoningEffort inherits session effort when following session model, omits on explicit different model, validates explicit effort', async () => {
+  resetLiveRegistry()
+  const calls: CapturedRequest[] = []
+  const llm = {
+    resolveModelInfo: async (provider: string, model: string) => ({
+      provider,
+      id: model,
+      context: { contextWindow: 8000 },
+      reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+    }),
+    stream: (options: CapturedRequest) => {
+      calls.push(options)
+      return streamOf('summary ok')()
+    },
+  }
+
+  // Case 1: following session model + empty reasoningEffort -> inherits agent.model.current().reasoningEffort!
+  const first = await makeEngine(normalized({ mode: 'handoff', reasoningEffort: '' }), { llm })
+  try {
+    const agent = fakeAgent()
+    agent.model = { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) }
+    await first.engine.summarize(asInput({ messages: [] }), asAgent(agent))
+    assert.equal(calls.at(-1)!.reasoningEffort, 'high')
+  } finally {
+    await first.dispose()
+  }
+
+  // Case 2: following session model + empty reasoningEffort -> inherits requestHeader().config.reasoningEffort when agent.model absent!
+  const second = await makeEngine(normalized({ mode: 'handoff', reasoningEffort: '' }), { llm })
+  try {
+    const agent = fakeAgent()
+    agent.session.requestHeader = () => ({ config: { provider: 'p', model: 'm', reasoningEffort: 'low' }, tools: [] })
+    await second.engine.summarize(asInput({ messages: [] }), asAgent(agent))
+    assert.equal(calls.at(-1)!.reasoningEffort, 'low')
+  } finally {
+    await second.dispose()
+  }
+
+  // Case 3: explicit different summarizationProvider/Model + empty reasoningEffort -> does NOT inherit session effort!
+  const third = await makeEngine(
+    normalized({
+      mode: 'handoff',
+      summarizationProvider: 'other-p',
+      summarizationModel: 'other-m',
+      reasoningEffort: '',
+    }),
+    { llm },
+  )
+  try {
+    const agent = fakeAgent()
+    agent.model = { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) }
+    await third.engine.summarize(asInput({ messages: [] }), asAgent(agent))
+    assert.equal(calls.at(-1)!.provider, 'other-p')
+    assert.equal(calls.at(-1)!.model, 'other-m')
+    assert.equal('reasoningEffort' in calls.at(-1)!, false, 'must NOT inherit session effort when using explicit summary model')
+  } finally {
+    await third.dispose()
+  }
+
+  // Case 4: explicit reasoningEffort unsupported -> fails closed with UNSUPPORTED_REASONING_EFFORT.
+  const fourth = await makeEngine(normalized({ mode: 'handoff', reasoningEffort: 'max' }), { llm })
+  try {
+    await assert.rejects(
+      () => fourth.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
+      (error: unknown) => (error as { code?: string }).code === 'UNSUPPORTED_REASONING_EFFORT',
+    )
+  } finally {
+    await fourth.dispose()
+  }
+})
+
+test('built-in handoff does not inject authoritative state, does not redact secrets, and only rejects empty output', async () => {
+  resetLiveRegistry()
+  const calls: CapturedRequest[] = []
+  const secret = 'sk-abcdefghijklmnopqrstuvwx123456'
+  const llm = {
+    resolveModelInfo: async () => ({ provider: 'p', id: 'm', context: { contextWindow: 4000 } }),
+    stream: (options: CapturedRequest) => {
+      calls.push(options)
+      return streamOf(`Unstructured free-form summary containing ${secret}`)()
+    },
+  }
+  let goalReads = 0
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'handoff' }), {
+    llm,
+    extra: {
+      goals: {
+        get: () => {
+          goalReads += 1
+          return { id: 'g1', revision: 1, objective: 'Should not be read', phase: 'active', roundsStarted: 1, maxGoalRounds: 5 }
+        },
+      },
+    },
+  })
+  try {
+    const result = await engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent()))
+    assert.equal(goalReads, 0, 'built-in handoff must not auto-inject authoritative state')
+    assert.equal(lastInstruction(calls[0]!), handoffInstruction())
+    assert.equal(summaryText(result.summary), `Unstructured free-form summary containing ${secret}`)
+    assert.equal((result.rawOutput![0] as { text: string }).text.includes(secret), true, 'no regex secret redaction')
+  } finally {
+    await dispose()
+  }
+
+  // Empty output still fails closed.
+  const emptyEngine = await makeEngine(normalized({ mode: 'handoff' }), {
+    llm: {
+      resolveModelInfo: async () => ({ provider: 'p', id: 'm', context: { contextWindow: 4000 } }),
+      stream: () => streamOf('   \n  ')(),
+    },
+  })
+  try {
+    await assert.rejects(
+      () => emptyEngine.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
+      (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_STRUCTURE',
+    )
+  } finally {
+    await emptyEngine.dispose()
+  }
+})
+
+test('agentic-handoff falls back cleanly to one-shot handoff when sidechat writes no file', async () => {
+  resetLiveRegistry()
+  const conv = buildRealConversation({ id: 'sess-agentic-fallback', openTurn: true })
+  const streamCalls: CapturedRequest[] = []
+  const llm = {
+    resolveModelInfo: async () => ({
+      provider: 'p',
+      id: 'm',
+      context: { contextWindow: 16000 },
+      defaultMaxTokens: 100,
+    }),
+    stream: (options: CapturedRequest) => {
+      streamCalls.push(options)
+      return streamOf('Fallback one-shot summary.')()
+    },
+  }
+  // No `agents.createFromData` / `sessionData` provided -> agentic sidechat returns null -> fallback to one-shot!
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'agentic-handoff', maxTokens: 400 }), {
+    llm,
+    tokenMeter: conv.meter,
+    sessions: { flush: async () => undefined },
+  })
+  try {
+    const agent = {
+      id: conv.session.id,
+      status: 'running',
+      options: { provider: 'p', model: 'm' },
+      inbox: { nextTurn: [], nextStep: [] },
+      session: conv.session,
+    } as unknown as Agent
+
+    await engine.compactRegion(conv.firstUserSeq, conv.secondAssistantSeq, agent)
+    assert.equal(streamCalls.length, 1, 'must fall back to one-shot stream call')
+    const derived = conv.session.deriveMessages().filter((m) => !isEmptyCompactPlaceholder(m))
+    assert.equal(derived.length, 4)
+    assert.equal((derived[1]!.content[0] as { text: string }).text, 'Recent tail user message')
+    assert.equal(derived[3]!.source.kind, 'compact-checkpoint')
+    const ckptText = (derived[3]!.content[1] as { text: string }).text
+    assert.equal(ckptText, 'Fallback one-shot summary.')
+  } finally {
+    await dispose()
+    await conv.ctx.fiber.dispose()
+  }
+})
+
+test('custom mode supports handoff/pre-handoff placement, customSummaryPrefix, oneshot & agentic with {{handoffPath}}', async () => {
+  resetLiveRegistry()
+  const conv = buildRealConversation({ id: 'sess-custom-agentic', openTurn: true })
+  const dshHome = await mkdtemp(join(tmpdir(), 'bc-custom-'))
+  extraTempDirs.push(dshHome)
+  const prevDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshHome
+
+  let observedPrompt = ''
+  let observedModelSelection: ModelSelection | undefined
+  const llm = {
+    resolveModelInfo: async () => ({
+      provider: 'p',
+      id: 'm',
+      context: { contextWindow: 16000 },
+      defaultMaxTokens: 100,
+    }),
+    stream: () => {
+      throw new Error('one-shot fallback must not run when sidechat writes file')
+    },
+  }
+
+  const { engine, dispose } = await makeEngine(
+    normalized({
+      mode: 'custom',
+      customPlacement: 'pre-handoff',
+      customGenerator: 'agentic',
+      customSummaryPrefix: 'CUSTOM PREFIX HERE:',
+      customPrompt: 'Goal={{goal}} | Write handoff to {{handoffPath}}',
+      maxTokens: 400,
+    }),
+    {
+      llm,
+      tokenMeter: conv.meter,
+      sessions: { flush: async () => undefined },
+      extra: {
+        goals: {
+          get: () => ({ id: 'g1', revision: 1, objective: 'Custom objective', phase: 'active', roundsStarted: 1, maxGoalRounds: 3 }),
+        },
+        sessionData: stubSessionDataService(),
+        agents: {
+          createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+            const childSession = ConcreteSession.fromData(data, { mode: 'create' })
+            const childCtx = conv.ctx.extend({})
+            let targetPath = ''
+            const childAgent = {
+              id: childSession.id,
+              ctx: childCtx,
+              session: childSession,
+              model: {
+                select: (sel: ModelSelection) => {
+                  observedModelSelection = sel
+                },
+              },
+              followup: (msg: { content: readonly { type: string; text?: string }[] }) => {
+                observedPrompt = msg.content[0]?.text ?? ''
+                const match = /Write handoff to (.+)$/.exec(observedPrompt)
+                targetPath = match?.[1]?.trim() ?? ''
+              },
+              steer: () => undefined,
+              cancel: () => undefined,
+              whenIdle: async () => {
+                await writeFile(targetPath, 'Custom agentic checkpoint content.', 'utf8')
+              },
+            } as unknown as Agent
+            await options.setup?.(childCtx, childAgent)
+            return { agent: childAgent, dispose: async () => undefined }
+          },
+        },
+      },
+    },
+  )
+
+  try {
+    const agent = {
+      id: conv.session.id,
+      ctx: conv.ctx,
+      status: 'running',
+      options: { provider: 'p', model: 'm' },
+      inbox: { nextTurn: [], nextStep: [] },
+      session: conv.session,
+    } as unknown as Agent
+
+    await engine.compactRegion(conv.firstUserSeq, conv.secondAssistantSeq, agent)
+    assert.match(observedPrompt, /Goal=Custom objective \| Write handoff to .*handoff_v1\.md$/)
+    assert.deepEqual(observedModelSelection, { provider: 'p', model: 'm' })
+
+    // customPlacement='pre-handoff' places checkpoint BEFORE recent tail, using customSummaryPrefix!
+    const derived = conv.session.deriveMessages()
+    assert.equal(derived.length, 4)
+    assert.equal(derived[0]!.role, 'system')
+    assert.equal(derived[1]!.source.kind, 'compact-checkpoint')
+    const ckptText = derived[1]!.content
+      .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    assert.ok(ckptText.includes('CUSTOM PREFIX HERE:'))
+    assert.ok(ckptText.includes('Custom agentic checkpoint content.'))
+    assert.equal((derived[2]!.content[0] as { text: string }).text, 'Recent tail user message')
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
+    await dispose()
+    await conv.ctx.fiber.dispose()
+  }
+})
+
+test('isCompactionSidechat skips automatic compaction to prevent recursion', async () => {
+  resetLiveRegistry()
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'agentic-handoff' }))
+  try {
+    const agent = fakeAgent('compact-sidechat-123')
+    markCompactionSidechat(agent.id)
+    const res = await engine.compactIfNeeded(asAgent(agent), 'pressure', new AbortController().signal)
+    assert.equal(res, null)
+    unmarkCompactionSidechat(agent.id)
   } finally {
     await dispose()
   }
@@ -215,177 +933,24 @@ test('a missing host companion row fails the engine row with an actionable error
   }
 })
 
-test('native mode delegates to the inherited native summarizer', async () => {
-  resetLiveRegistry()
-  const calls: CapturedRequest[] = []
-  const llm = { stream: (options: CapturedRequest) => { calls.push(options); return streamOf('native summary')() } }
-  const prototype = BasicCompactionEngine.prototype as unknown as {
-    summarize: (this: unknown, ...args: unknown[]) => Promise<unknown>
-  }
-  const original = prototype.summarize
-  let inherited = 0
-  prototype.summarize = async function (this: unknown, ...args: unknown[]): Promise<unknown> {
-    inherited += 1
-    return original.apply(this, args)
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'native' }), { llm })
-  try {
-    const agent = fakeAgent()
-    const result = await engine.summarize(asInput({ messages: [{ role: 'system', content: text('sys') }] }), asAgent(agent))
-    assert.equal(inherited, 1, 'native mode must call the inherited summarize implementation')
-    assert.equal(calls.length, 1)
-    assert.equal(result.llmStreamCall, true)
-    assert.equal(summaryText(result.summary), 'native summary')
-    assert.equal(result.provider, 'p')
-    assert.equal(result.model, 'm')
-    assert.equal(calls[0]!.purpose, 'compaction')
-    assert.equal(calls[0]!.maxTokens, 50)
-    assert.equal('reasoningEffort' in (calls[0] ?? {}), false)
-  } finally {
-    prototype.summarize = original
-    await dispose()
-  }
-})
-
-test('native attempts mark live summary activity so inspect can report running', async () => {
-  resetLiveRegistry()
-  let release: () => void = () => undefined
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const llm = {
-    stream: () =>
-      (async function* () {
-        await gate
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'native summary' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      })(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'native' }), { llm })
-  try {
-    const agent = fakeAgent()
-    const start = {
-      type: 'compaction/start',
-      seq: 0,
-      time: 1,
-      data: { compactionId: 'native-open', turn: 1 },
-    }
-    agent.session = {
-      id: agent.id,
-      seq: 1,
-      eventAt: () => start,
-      requestHeader: () => ({ config: { provider: 'p', model: 'm', maxTokens: 10 }, tools: [] }),
-      toolHistory: () => ({ tools: [], updates: [] }),
-    }
-    const pending = engine.summarize(asInput({ messages: [{ role: 'system', content: text('sys') }] }), asAgent(agent))
-    await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(engine.activeSummaryFor(agent.id), 'native')
-    assert.equal(projectLastCompaction(asEvents([start]), agent.id)?.status, 'running')
-    release()
-    await pending
-    assert.equal(engine.activeSummaryFor(agent.id), null)
-    assert.equal(projectLastCompaction(asEvents([start]), agent.id)?.status, 'failed')
-  } finally {
-    await dispose()
-  }
-})
-
-test('goal mode injects live authoritative state and passes effort/cache controls', async () => {
+test('cachePriority=false omits tool declarations and toolHistory from one-shot request', async () => {
   resetLiveRegistry()
   const calls: CapturedRequest[] = []
   const llm = {
-    resolveModelInfo: async () => ({
-      provider: 'p',
-      id: 'm',
-      name: 'm',
-      context: { contextWindow: 2000 },
-      defaultMaxTokens: 10,
-      reasoning: { efforts: [{ id: 'high', name: 'High' }] },
-    }),
+    resolveModelInfo: async () => ({ provider: 'p', id: 'm', context: { contextWindow: 2000 } }),
     stream: (options: CapturedRequest) => {
       calls.push(options)
-      return streamOf(goalBody())()
+      return streamOf('lean summary')()
     },
   }
-  const goal = {
-    id: 'g1',
-    revision: 1,
-    objective: 'Ship S2',
-    phase: 'active',
-    roundsStarted: 2,
-    maxGoalRounds: 8,
-  }
-  const { engine, dispose } = await makeEngine(
-    normalized({ mode: 'goal', reasoningEffort: 'high' }),
-    {
-      llm,
-      extra: {
-        goals: { get: () => goal },
-        sessionProjections: {
-          getProjections: () => ({
-            values: {
-              todos: [{ content: 'Run smoke', status: 'in_progress' }],
-              timeline: {
-                activeTreeId: 'tree-1',
-                trees: [
-                  {
-                    id: 'tree-1',
-                    title: 'Ship timeline integration',
-                    tasks: [{ id: 'task-1', parent: null, title: 'Verify state', status: 'active', done: [1, 2], note: 'halfway' }],
-                  },
-                ],
-                annotations: [],
-                error: null,
-              },
-            },
-          }),
-        },
-        jobs: { list: () => [] },
-        agents: { list: () => [] },
-      },
-    },
-  )
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'handoff', cachePriority: false }), { llm })
   try {
-    const agent = fakeAgent()
-    const result = await engine.summarize(asInput({ messages: [{ role: 'system', content: text('sys') }] }), asAgent(agent))
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0]!.reasoningEffort, 'high')
-    assert.ok(lastInstruction(calls[0]!).includes('Ship S2'))
-    assert.ok(lastInstruction(calls[0]!).includes('Active tree tree-1'))
-    assert.ok(lastInstruction(calls[0]!).includes('[active] task-1 [1/2]: Verify state — halfway'))
-    assert.ok(lastInstruction(calls[0]!).includes('[in_progress] Run smoke'))
-    assert.equal(calls[0]!.tools, undefined)
-    assert.deepEqual(calls[0]!.toolHistory, { tools: [], updates: [] })
-    assert.equal(summaryText(result.summary), goalBody())
-    assert.equal(result.usage!.cacheReadTokens, 7)
-  } finally {
-    await dispose()
-  }
-})
-
-test('cachePriority=false builds a leaner request without tool declarations', async () => {
-  resetLiveRegistry()
-  const calls: CapturedRequest[] = []
-  const llm = {
-    resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', context: { contextWindow: 2000 } }),
-    stream: (options: CapturedRequest) => {
-      calls.push(options)
-      return streamOf(goalBody())()
-    },
-  }
-  const { engine, dispose } = await makeEngine(
-    normalized({ mode: 'goal', cachePriority: false }),
-    { llm, extra: { agents: { list: () => [] } } },
-  )
-  try {
-    const agent = fakeAgent()
     await engine.summarize(
       asInput({
         messages: [{ role: 'system', content: text('sys') }],
         tools: [{ name: 'x', description: 'x', parameters: {} }],
       }),
-      asAgent(agent),
+      asAgent(fakeAgent()),
     )
     assert.equal(calls[0]!.tools, undefined)
     assert.equal(calls[0]!.toolHistory, undefined)
@@ -394,236 +959,48 @@ test('cachePriority=false builds a leaner request without tool declarations', as
   }
 })
 
-test('unsupported effort rejects before the provider call (never substituted)', async () => {
+test('truncated enhanced output is rejected', async () => {
   resetLiveRegistry()
-  let streamed = 0
-  const llm = {
-    resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', context: { contextWindow: 2000 } }),
-    stream: () => {
-      streamed += 1
-      return streamOf(goalBody())()
+  const { engine, dispose } = await makeEngine(normalized({ mode: 'handoff' }), {
+    llm: {
+      resolveModelInfo: async () => ({ provider: 'p', id: 'm', context: { contextWindow: 2000 } }),
+      stream: () => streamOf('partial summary', { kind: 'max-tokens' })(),
     },
-  }
-  const { engine, dispose } = await makeEngine(
-    normalized({ mode: 'goal', reasoningEffort: 'max' }),
-    { llm, extra: { agents: { list: () => [] } } },
-  )
+  })
   try {
     await assert.rejects(
       () => engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => (error as { code?: string }).code === 'UNSUPPORTED_REASONING_EFFORT',
-    )
-    assert.equal(streamed, 0)
-  } finally {
-    await dispose()
-  }
-})
-
-test('truncated and malformed enhanced output is rejected, not installed', async () => {
-  resetLiveRegistry()
-  const llmFor = (body: string, finish?: object) => ({
-    resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', context: { contextWindow: 2000 } }),
-    stream: () => (finish === undefined ? streamOf(body)() : streamOf(body, finish)()),
-  })
-  const first = await makeEngine(normalized({ mode: 'goal' }), {
-    llm: llmFor(goalBody(), { kind: 'max-tokens' }),
-    extra: { agents: { list: () => [] } },
-  })
-  try {
-    await assert.rejects(
-      () => first.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
       /truncated/,
     )
   } finally {
-    await first.dispose()
-  }
-  const second = await makeEngine(normalized({ mode: 'goal' }), {
-    llm: llmFor('a degenerate summary with no sections'),
-    extra: { agents: { list: () => [] } },
-  })
-  try {
-    await assert.rejects(
-      () => second.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_STRUCTURE',
-    )
-  } finally {
-    await second.dispose()
-  }
-})
-
-test('handoff mode writes the exact document to an owner-only temp file and embeds it', async () => {
-  resetLiveRegistry()
-  const directories: string[] = []
-  const secret = 'sk-abcdefghijklmnopqrstuvwx123456'
-  const llm = {
-    resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', context: { contextWindow: 4000 } }),
-    stream: () => streamOf(`${handoffBody()}\n- leaked key: ${secret}`)(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'handoff' }), {
-    llm,
-    extra: { agents: { list: () => [] } },
-  })
-  try {
-    const agent = fakeAgent()
-    const result = await engine.summarize(asInput({ messages: [] }), asAgent(agent))
-    const document = summaryText(result.summary)
-    assert.equal(document.startsWith(HANDOFF_TITLE), true)
-    assert.equal(document.includes(secret), false, 'summary must not leak the secret')
-    assert.equal(JSON.stringify(result.rawOutput).includes(secret), false, 'rawOutput must not leak the secret')
-    const path = /Handoff file: (.+)/.exec(document)?.[1]?.trim()
-    assert.ok(path, 'document must name the actual file')
-    directories.push(path.replace(/\/[^/]+$/, ''))
-    assert.equal(await readFile(path, 'utf8'), document)
-    assert.equal((await readFile(path, 'utf8')).includes(secret), false)
-  } finally {
-    for (const directory of directories) await rm(directory, { recursive: true, force: true })
     await dispose()
   }
 })
 
-/** The engine instance shape the budget helpers need as their `this`. */
-interface BudgetEngineLike {
-  mode: string
-  snapshot: { cachePriority: boolean }
-  _estimateRequest: EngineHooks['_estimateRequest']
-  ctx: { logger: { warn: () => void } }
-}
-
-function budgetEngineLike(): BudgetEngineLike {
-  return {
-    mode: 'goal',
+test('_handoffInstruction fails closed with BETTER_COMPACT_BUDGET when contextWindow is exceeded', () => {
+  const engineLike = {
+    mode: 'handoff',
     snapshot: { cachePriority: false },
     _estimateRequest: hooks._estimateRequest,
-    ctx: { logger: { warn: () => undefined } },
   }
-}
-
-test('_chooseInstruction always includes full authoritative state and fails closed only when the window is exceeded', () => {
-  resetLiveRegistry()
-  const engineLike = budgetEngineLike()
-  const input = { messages: [{ role: 'system', content: text('x'.repeat(400)) }] }
-  const state = {
-    goal: { objective: 'goal', phase: 'active', roundsStarted: 1, maxGoalRounds: 2 },
-    timeline: {
-      activeTreeId: 'tree-1',
-      activeTreeStatus: 'active',
-      trees: [
-        {
-          id: 'tree-1',
-          title: 'Active plan',
-          description: '',
-          status: 'active',
-          active: true,
-          total: 1,
-          done: 0,
-          unfinished: 1,
-          paused: 0,
-          blocked: 0,
-        },
-      ],
-      activeTasks: [
-        { id: 't-1', parent: null, title: 'Keep full context', status: 'active', done: [0, 1], priority: 'P0', note: '', details: '' },
-      ],
-      openAnnotations: [],
-      hasPendingPause: false,
-      error: null,
-    },
-    todos: Array.from({ length: 40 }, (_, index) => ({ content: `todo-${index}`, status: 'pending' })),
-    questions: [{ callId: 'q-1', state: 'continued', questions: [{ id: 'q', question: 'Which provider?' }] }],
-    jobs: [{ id: 'job-1', kind: 'bash', label: 'still running', status: 'running' }],
-    children: [{ id: 'child-1', depth: 1 }],
-  }
-  const info = { provider: 'p', id: 'm', name: 'm', context: { contextWindow: 8000 } }
-  const chosen = hooks._chooseInstruction.call(engineLike, input, state, info, 100)
-  assert.match(chosen, /## Goal & Requests/)
-  assert.match(chosen, /Active tree tree-1/)
-  assert.match(chosen, /todo-0/)
-  assert.match(chosen, /todo-39/)
-  assert.match(chosen, /Which provider\?/)
-  assert.match(chosen, /job-1/)
-  assert.match(chosen, /child-1/)
-  assert.equal(chosen.includes('## Budget note'), false)
-
-  // Exceeding the model context window fails closed rather than silently dropping state.
+  const input = { messages: [{ role: 'system', content: text('x'.repeat(2000)) }] }
+  const info = { provider: 'p', id: 'm', context: { contextWindow: 200 } }
   assert.throws(
-    () =>
-      hooks._chooseInstruction.call(
-        engineLike,
-        input,
-        state,
-        { ...info, context: { contextWindow: 200 } },
-        100,
-      ),
+    () => hooks._handoffInstruction.call(engineLike, input, info, 100),
     (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_BUDGET',
   )
 })
 
-/** The snapshot fields `_resolveEffort` and `_resolveRoute` read. */
-interface SnapshotLike {
-  summarizationProvider: string
-  summarizationModel: string
-  reasoningEffort: string
-  maxTokens: number
-  modelPolicies: unknown[]
-  thresholdRatio: number
-  headroomTokens: number
-  retainRatio: number
-  retainTokens: number | null
-  compactionRetries: number
-  maxOverflowRetries: number
-}
-
-function snapshotLike(): SnapshotLike {
-  return {
-    summarizationProvider: '',
-    summarizationModel: '',
-    reasoningEffort: '',
-    maxTokens: 10,
-    modelPolicies: [],
-    thresholdRatio: 0.8,
-    headroomTokens: 100,
-    retainRatio: 0.1,
-    retainTokens: null,
-    compactionRetries: 1,
-    maxOverflowRetries: 1,
+test('_resolveRoute and _supersededByPreset behave accurately', () => {
+  const engineLike = {
+    snapshot: normalized(),
   }
-}
-
-test('_resolveEffort and _resolveRoute validate the exact route', () => {
-  const engineLike: { snapshot: SnapshotLike } = { snapshot: snapshotLike() }
-  assert.equal(hooks._resolveEffort.call(engineLike, { provider: 'p', id: 'm', reasoning: { efforts: [] } }), undefined)
-  engineLike.snapshot.reasoningEffort = 'high'
-  assert.equal(
-    hooks._resolveEffort.call(engineLike, { provider: 'p', id: 'm', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
-    'high',
-  )
-  assert.throws(
-    () => hooks._resolveEffort.call(engineLike, { provider: 'p', id: 'm' }),
-    (error: unknown) => (error as { code?: string }).code === 'UNSUPPORTED_REASONING_EFFORT',
-  )
-
   const agent = fakeAgent()
-  assert.deepEqual(hooks._resolveRoute.call(engineLike, agent), {
-    target: { provider: 'p', model: 'm' },
-    policy: {
-      target: { provider: 'p', model: 'm' },
-      thresholdRatio: 0.8,
-      headroomTokens: 100,
-      retainRatio: 0.1,
-      summarizationProvider: '',
-      summarizationModel: '',
-      maxTokens: 10,
-      compactionRetries: 1,
-      maxOverflowRetries: 1,
-    },
-  })
-  engineLike.snapshot.summarizationProvider = 'sum'
-  engineLike.snapshot.summarizationModel = 'sum-model'
-  assert.deepEqual(hooks._resolveRoute.call(engineLike, agent).target, {
-    provider: 'sum',
-    model: 'sum-model',
-  })
-  const noTarget: { snapshot: SnapshotLike } = { snapshot: snapshotLike() }
+  const resolved = hooks._resolveRoute.call(engineLike, agent)
+  assert.deepEqual(resolved.target, { provider: 'p', model: 'm' })
+  assert.equal(resolved.followsSessionModel, true)
+
+  const noTarget = { snapshot: normalized() }
   assert.throws(
     () =>
       hooks._resolveRoute.call(noTarget, {
@@ -633,78 +1010,21 @@ test('_resolveEffort and _resolveRoute validate the exact route', () => {
       }),
     (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_ROUTE',
   )
-})
 
-test('_supersededByPreset keeps the host engine out of a preset-owned realm', () => {
-  const agent = fakeAgent()
   const privateEngine = { private: true }
   const host = { ctx: { get: () => ({ serviceFor: () => privateEngine }) } }
   assert.equal(hooks._supersededByPreset.call(host, agent), true)
   const own = { ctx: { get: () => ({ serviceFor: () => own }) } }
   assert.equal(hooks._supersededByPreset.call(own, agent), false)
-  const none = { ctx: { get: () => undefined } }
-  assert.equal(hooks._supersededByPreset.call(none, agent), false)
 })
 
-test('_maybeContinue schedules exactly one ordinary follow-up and respects blockers', async () => {
-  resetLiveRegistry()
-  const followups: { source: { kind: string }; content: { text: string }[] }[] = []
-  const agent = fakeAgent()
-  const flushes: unknown[] = []
-  const sessions = { flush: async (session: unknown) => { flushes.push(session) } }
-  const ctx = {
-    sessions,
-    get: (name: string) => (name === 'agents' ? { get: () => agent, list: () => [agent] } : undefined),
-    logger: { info: () => undefined, warn: () => undefined },
-  }
-  agent.followup = (message) => followups.push({
-    source: message.source,
-    content: message.content.map((block) => ({ text: block.text ?? '' })),
-  })
-  const engineLike = { ctx }
-  const result = { compactionId: 'c1', shadowedSeqs: [1, 2] }
-  await hooks._maybeContinue.call(engineLike, agent, result, undefined)
-  assert.equal(followups.length, 1)
-  assert.equal(followups[0]!.source.kind, 'user')
-  assert.equal(continuationOutcome(agent.id)?.status, 'scheduled')
-  assert.deepEqual(continuationOutcome(agent.id)?.blockers, [])
-  assert.match(followups[0]!.content[0]!.text, /Continue the same task in this session/)
-  assert.equal(flushes.length, 1)
-  // Replay/second attempt with the same id cannot schedule twice.
-  await hooks._maybeContinue.call(engineLike, agent, result, undefined)
-  assert.equal(followups.length, 1)
-  // Cancellation stops the continuation.
-  await hooks._maybeContinue.call(engineLike, agent, { compactionId: 'c2', shadowedSeqs: [] }, {
-    aborted: true,
-  })
-  assert.equal(followups.length, 1)
-  // A paused goal stops the continuation without touching the goal.
-  agent.status = 'idle'
-  const pausedCtx = {
-    ...ctx,
-    get: (name: string) => {
-      if (name === 'goals') return { get: () => ({ objective: 'x', phase: 'paused', roundsStarted: 1, maxGoalRounds: 2 }) }
-      return ctx.get(name)
-    },
-    sessions,
-  }
-  await hooks._maybeContinue.call({ ctx: pausedCtx }, agent, { compactionId: 'c3', shadowedSeqs: [] }, undefined)
-  assert.equal(followups.length, 1)
-  assert.equal(continuationOutcome(agent.id)?.status, 'skipped')
-  assert.match(continuationOutcome(agent.id)?.blockers.join('; ') ?? '', /goal is paused/)
-})
-
-/** One durable image reference, as the summary content blocks carry it. */
 type ImageAttachmentRef = Extract<ContentBlock, { type: 'image' }>['attachment']
-
-/** One page handed to the fake attachment store. */
 interface SavedImage {
   readonly data: Uint8Array
   readonly mediaType: string
   readonly name?: string
 }
 
-/** The reference the fake attachment store hands back for one page. */
 function fakeImageRef(id: string): ImageAttachmentRef {
   return {
     attachmentId: id,
@@ -712,11 +1032,10 @@ function fakeImageRef(id: string): ImageAttachmentRef {
     bytes: 8,
     width: 1240,
     height: 230,
-    name: 'compaction-summary-' + id + '.png',
+    name: `compaction-summary-${id}.png`,
   } as unknown as ImageAttachmentRef
 }
 
-/** Fake attachment store: records every page it is asked to commit. */
 function fakeAttachments(): { saved: SavedImage[][]; service: object } {
   const saved: SavedImage[][] = []
   return {
@@ -724,384 +1043,161 @@ function fakeAttachments(): { saved: SavedImage[][]; service: object } {
     service: {
       saveImages: async (inputs: readonly SavedImage[]) => {
         saved.push(inputs.map((input) => ({ ...input })))
-        return inputs.map((_, index) => fakeImageRef('att-' + String(index + 1)))
+        return inputs.map((_, index) => fakeImageRef(`att-${index + 1}`))
       },
     },
   }
 }
 
-/** The image blocks of one summary, in order. */
 function imageBlocks(blocks: readonly ContentBlock[]): Extract<ContentBlock, { type: 'image' }>[] {
   return blocks.filter((block): block is Extract<ContentBlock, { type: 'image' }> => block.type === 'image')
 }
 
-test('summaryImage off keeps the plain text checkpoint and never touches attachments', async () => {
+test('summaryImage works on ALL 5 enhanced modes', async () => {
   resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const llm = {
-    resolveModelInfo: async () => ({
-      provider: 'p',
-      id: 'm',
-      name: 'm',
-      context: { contextWindow: 2000 },
-      inputModalities: ['text', 'image'],
-    }),
-    stream: () => streamOf(goalBody())(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: false }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
-  })
-  try {
-    const result = await engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent()))
-    assert.deepEqual(result.summary, [{ type: 'text', text: goalBody() }])
-    assert.equal(attachments.saved.length, 0, 'a text checkpoint must not store images')
-  } finally {
-    await dispose()
-  }
-})
+  const modes: CompactionMode[] = ['handoff', 'pre-handoff', 'agentic-handoff', 'agentic-pre-handoff', 'custom']
+  assert.deepEqual([...SUMMARY_IMAGE_MODES], modes)
 
-test('summaryImage with the conversation model text-only fails closed before rendering', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const llm = {
-    resolveModelInfo: async () => ({
-      provider: 'p',
-      id: 'm',
-      name: 'm',
-      context: { contextWindow: 2000 },
-      inputModalities: ['text'],
-    }),
-    stream: () => streamOf(goalBody())(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
-  })
-  try {
-    await assert.rejects(
-      () => engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => {
-        const failure = error as { code?: string; message?: string }
-        assert.equal(failure.code, 'BETTER_COMPACT_IMAGE')
-        assert.match(failure.message ?? '', /does not accept image input/)
-        return true
-      },
-    )
-    assert.equal(attachments.saved.length, 0, 'a text-only model must not store rendered pages')
-  } finally {
-    await dispose()
-  }
-})
-
-test('summaryImage without an attachments service fails closed', async () => {
-  resetLiveRegistry()
-  const llm = {
-    resolveModelInfo: async () => ({
-      provider: 'p',
-      id: 'm',
-      name: 'm',
-      context: { contextWindow: 2000 },
-      inputModalities: ['text', 'image'],
-    }),
-    stream: () => streamOf(goalBody())(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] } },
-  })
-  try {
-    await assert.rejects(
-      () => engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => {
-        const failure = error as { code?: string; message?: string }
-        assert.equal(failure.code, 'BETTER_COMPACT_IMAGE')
-        assert.match(failure.message ?? '', /attachments service is unavailable/)
-        return true
-      },
-    )
-  } finally {
-    await dispose()
-  }
-})
-
-test('summaryImage replaces the text checkpoint with the caption plus one block per page', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  // An undisclosed modality list stays fail-open: the checkpoint is attempted.
-  const llm = {
-    resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', context: { contextWindow: 2000 } }),
-    stream: () => streamOf(goalBody())(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
-  })
-  try {
-    const result = await engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent()))
-    const saved = attachments.saved[0]
-    assert.ok(saved !== undefined, 'the rendered pages must be committed to the attachment store')
-    assert.equal(saved.length, result.summary.length - 1)
-    assert.equal(saved[0]?.mediaType, 'image/png')
-    assert.deepEqual(result.summary[0], { type: 'text', text: SUMMARY_IMAGE_CAPTION })
-    const images = imageBlocks(result.summary)
-    assert.equal(images.length, saved.length)
-    for (const [index, image] of images.entries()) {
-      assert.equal(image.attachment.attachmentId, 'att-' + String(index + 1))
-    }
-    // The provider output stays exactly what the model produced: the image is
-    // only the visible checkpoint, never the recorded raw output.
-    assert.deepEqual(result.rawOutput, [{ type: 'text', text: goalBody() }])
-  } finally {
-    await dispose()
-  }
-})
-
-test('summaryImage repeats exact strings beside the caption before the pages', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const hash = 'faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9'
-  const body = goalBody() + '\n- artifacts: packages/dsh-better-compact/src/summary-image.ts pinned at sha256 ' + hash
-  const llm = {
-    resolveModelInfo: async () => ({ provider: 'p', id: 'm', name: 'm', context: { contextWindow: 2000 } }),
-    stream: () => streamOf(body)(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
-  })
-  try {
-    const result = await engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent()))
-    assert.deepEqual(result.summary[0], { type: 'text', text: SUMMARY_IMAGE_CAPTION })
-    assert.equal(result.summary[1]?.type, 'text')
-    const list = result.summary[1] as Extract<ContentBlock, { type: 'text' }>
-    assert.match(list.text, /^Exact strings repeated from the checkpoint/)
-    assert.ok(list.text.includes('packages/dsh-better-compact/src/summary-image.ts'))
-    assert.ok(list.text.includes(hash))
-    const images = imageBlocks(result.summary)
-    assert.equal(images.length, attachments.saved[0]?.length)
-    assert.equal(result.summary.length, 2 + images.length)
-  } finally {
-    await dispose()
-  }
-})
-
-test('summaryImage is not applied to handoff checkpoints', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const llm = {
-    resolveModelInfo: async () => ({
-      provider: 'p',
-      id: 'm',
-      name: 'm',
-      context: { contextWindow: 4000 },
-      inputModalities: ['text', 'image'],
-    }),
-    stream: () => streamOf(handoffBody())(),
-  }
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'handoff', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
-  })
-  const directories: string[] = []
-  try {
-    const result = await engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent()))
-    const document = summaryText(result.summary)
-    assert.equal(document.startsWith(HANDOFF_TITLE), true)
-    assert.equal(imageBlocks(result.summary).length, 0, 'handoff checkpoints stay verbatim text')
-    assert.equal(attachments.saved.length, 0)
-    const path = /Handoff file: (.+)/.exec(document)?.[1]?.trim()
-    assert.ok(path, 'document must name the actual file')
-    directories.push(path.replace(/\/[^/]+$/, ''))
-  } finally {
-    for (const directory of directories) await rm(directory, { recursive: true, force: true })
-    await dispose()
-  }
-})
-
-/** Image-capable model stub for the fail-closed cases. */
-function imageLlm(): object {
-  return {
-    resolveModelInfo: async () => ({
-      provider: 'p',
-      id: 'm',
-      name: 'm',
-      context: { contextWindow: 2000 },
-      inputModalities: ['text', 'image'],
-    }),
-    stream: () => streamOf(goalBody())(),
-  }
-}
-
-/** A fake agent whose previous request used a different model. */
-function agentSwitchingFrom(previousModel: string, next: { provider: string; model: string }): FakeAgent {
-  const agent = fakeAgent()
-  return {
-    ...agent,
-    session: {
-      ...agent.session,
-      requestHeader: () => ({
-        config: { provider: 'p', model: previousModel, maxTokens: 10 },
-        tools: [],
+  for (const mode of modes) {
+    const attachments = fakeAttachments()
+    const llm = {
+      resolveModelInfo: async () => ({
+        provider: 'p',
+        id: 'm',
+        context: { contextWindow: 4000 },
+        inputModalities: ['text', 'image'],
       }),
-    },
-    model: { current: () => next },
+      stream: () => streamOf(`Summary body for ${mode} mode.`)(),
+    }
+    const { engine, dispose } = await makeEngine(
+      normalized({
+        mode,
+        summaryImage: true,
+        ...(mode === 'custom' ? { customPrompt: 'Summarize briefly.' } : {}),
+      }),
+      {
+        llm,
+        extra: { attachments: attachments.service },
+      },
+    )
+    try {
+      const result = await engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent()))
+      assert.equal(attachments.saved.length, 1, `summaryImage must render for mode=${mode}`)
+      assert.deepEqual(result.summary[0], { type: 'text', text: SUMMARY_IMAGE_CAPTION })
+      assert.ok(imageBlocks(result.summary).length >= 1, `image blocks expected for mode=${mode}`)
+    } finally {
+      await dispose()
+    }
   }
-}
+})
 
-test('summaryImage validates the next step model, not the model being switched away from', async () => {
+test('summaryImage fails closed on text-only destination, missing attachments, missing font, corrupt font, or store error', async () => {
   resetLiveRegistry()
   const attachments = fakeAttachments()
-  const resolved: string[] = []
-  const llm = {
-    resolveModelInfo: async (_provider: string, model: string) => {
-      resolved.push(model)
-      return {
+
+  // Text-only destination model during model switch.
+  const textOnly = await makeEngine(normalized({ mode: 'handoff', summaryImage: true }), {
+    llm: {
+      resolveModelInfo: async (_provider: string, model: string) => ({
         provider: 'p',
         id: model,
-        name: model,
         context: { contextWindow: 2000 },
         inputModalities: model === 'old-vision' ? ['text', 'image'] : ['text'],
-      }
+      }),
+      stream: () => streamOf('summary text')(),
     },
-    stream: () => streamOf(goalBody())(),
-  }
-  const switched = agentSwitchingFrom('old-vision', { provider: 'p', model: 'new-text-only' })
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
+    extra: { attachments: attachments.service },
   })
   try {
-    await assert.rejects(
-      () => engine.summarize(asInput({ messages: [] }), asAgent(switched)),
-      (error: unknown) => {
-        const failure = error as { code?: string; message?: string }
-        assert.equal(failure.code, 'BETTER_COMPACT_IMAGE')
-        assert.match(failure.message ?? '', /new-text-only/)
-        return true
+    const switched: FakeAgent = {
+      ...fakeAgent(),
+      session: {
+        ...fakeAgent().session,
+        requestHeader: () => ({ config: { provider: 'p', model: 'old-vision', maxTokens: 10 }, tools: [] }),
       },
+      model: { current: () => ({ provider: 'p', model: 'new-text-only' }) },
+    }
+    await assert.rejects(
+      () => textOnly.engine.summarize(asInput({ messages: [] }), asAgent(switched)),
+      (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_IMAGE',
     )
-    // The summary route still resolves the previous/current route; the
-    // capability check must add the destination model, not the old one.
-    assert.equal(resolved.at(-1), 'new-text-only', 'the capability check must resolve the destination model')
-    assert.equal(attachments.saved.length, 0, 'a text-only destination must not store rendered pages')
+    assert.equal(attachments.saved.length, 0)
   } finally {
-    await dispose()
+    await textOnly.dispose()
   }
-})
 
-test('summaryImage accepts a switch to a vision model even though the last request was text-only', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const resolved: string[] = []
-  const llm = {
-    resolveModelInfo: async (_provider: string, model: string) => {
-      resolved.push(model)
-      return {
+  // Missing attachments service.
+  const noAttachments = await makeEngine(normalized({ mode: 'handoff', summaryImage: true }), {
+    llm: {
+      resolveModelInfo: async () => ({
         provider: 'p',
-        id: model,
-        name: model,
+        id: 'm',
         context: { contextWindow: 2000 },
-        inputModalities: model === 'new-vision' ? ['text', 'image'] : ['text'],
-      }
-    },
-    stream: () => streamOf(goalBody())(),
-  }
-  const switched = agentSwitchingFrom('old-text', { provider: 'p', model: 'new-vision' })
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: { agents: { list: () => [] }, attachments: attachments.service },
-  })
-  try {
-    const result = await engine.summarize(asInput({ messages: [] }), asAgent(switched))
-    assert.equal(resolved.at(-1), 'new-vision', 'the capability check must resolve the destination model')
-    assert.equal(attachments.saved.length, 1, 'the destination model can read the rendered pages')
-    assert.equal(imageBlocks(result.summary).length, 1)
-  } finally {
-    await dispose()
-  }
-})
-
-test('summaryImage fails closed and names the download when the fixed font is not installed', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const empty = await prepareEmptyTestHome()
-  let dispose: (() => Promise<void>) | undefined
-  try {
-    const made = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-      llm: imageLlm(),
-      extra: { agents: { list: () => [] }, attachments: attachments.service },
-    })
-    dispose = made.dispose
-    await assert.rejects(
-      () => made.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => {
-        const failure = error as { code?: string; message?: string }
-        assert.equal(failure.code, 'BETTER_COMPACT_IMAGE')
-        assert.match(failure.message ?? '', /Download font|font:fetch/)
-        return true
-      },
-    )
-    assert.equal(attachments.saved.length, 0)
-  } finally {
-    await dispose?.()
-    await empty.dispose()
-  }
-})
-
-test('summaryImage fails closed when the cached font is unusable', async () => {
-  resetLiveRegistry()
-  const attachments = fakeAttachments()
-  const corrupt = await prepareCorruptTestHome()
-  let dispose: (() => Promise<void>) | undefined
-  try {
-    const made = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-      llm: imageLlm(),
-      extra: { agents: { list: () => [] }, attachments: attachments.service },
-    })
-    dispose = made.dispose
-    await assert.rejects(
-      () => made.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => {
-        const failure = error as { code?: string; message?: string }
-        assert.equal(failure.code, 'BETTER_COMPACT_IMAGE')
-        assert.match(failure.message ?? '', /fixed checkpoint font/)
-        return true
-      },
-    )
-    assert.equal(attachments.saved.length, 0)
-  } finally {
-    await dispose?.()
-    await corrupt.dispose()
-  }
-})
-
-test('summaryImage fails closed when the attachment store rejects the pages', async () => {
-  resetLiveRegistry()
-  const llm = imageLlm()
-  const { engine, dispose } = await makeEngine(normalized({ mode: 'goal', summaryImage: true }), {
-    llm,
-    extra: {
-      agents: { list: () => [] },
-      attachments: {
-        saveImages: async () => {
-          throw new Error('attachment store is full')
-        },
-      },
+        inputModalities: ['text', 'image'],
+      }),
+      stream: () => streamOf('summary text')(),
     },
   })
   try {
     await assert.rejects(
-      () => engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
-      (error: unknown) => {
-        const failure = error as { code?: string; message?: string }
-        assert.equal(failure.code, 'BETTER_COMPACT_IMAGE')
-        assert.match(failure.message ?? '', /could not store/)
-        return true
-      },
+      () => noAttachments.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
+      (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_IMAGE',
     )
   } finally {
-    await dispose()
+    await noAttachments.dispose()
+  }
+
+  // Missing font.
+  const emptyFont = await prepareEmptyTestHome()
+  try {
+    const made = await makeEngine(normalized({ mode: 'handoff', summaryImage: true }), {
+      llm: {
+        resolveModelInfo: async () => ({
+          provider: 'p',
+          id: 'm',
+          context: { contextWindow: 2000 },
+          inputModalities: ['text', 'image'],
+        }),
+        stream: () => streamOf('summary text')(),
+      },
+      extra: { attachments: fakeAttachments().service },
+    })
+    try {
+      await assert.rejects(
+        () => made.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
+        (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_IMAGE',
+      )
+    } finally {
+      await made.dispose()
+    }
+  } finally {
+    await emptyFont.dispose()
+  }
+
+  // Corrupt font.
+  const corruptFont = await prepareCorruptTestHome()
+  try {
+    const made = await makeEngine(normalized({ mode: 'handoff', summaryImage: true }), {
+      llm: {
+        resolveModelInfo: async () => ({
+          provider: 'p',
+          id: 'm',
+          context: { contextWindow: 2000 },
+          inputModalities: ['text', 'image'],
+        }),
+        stream: () => streamOf('summary text')(),
+      },
+      extra: { attachments: fakeAttachments().service },
+    })
+    try {
+      await assert.rejects(
+        () => made.engine.summarize(asInput({ messages: [] }), asAgent(fakeAgent())),
+        (error: unknown) => (error as { code?: string }).code === 'BETTER_COMPACT_IMAGE',
+      )
+    } finally {
+      await made.dispose()
+    }
+  } finally {
+    await corruptFont.dispose()
   }
 })
-

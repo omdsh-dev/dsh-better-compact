@@ -53,30 +53,12 @@ export interface CompactionFailure {
   readonly message: string
 }
 
-/** The manual handoff-continuation decision this process made. */
-export interface ContinuationOutcome {
-  readonly compactionId: string
-  readonly status: 'scheduled' | 'skipped'
-  readonly blockers: readonly string[]
-  /** When the decision was made (epoch milliseconds). */
-  readonly at: number
-}
-
-/** Inputs recorded by {@link recordContinuationOutcome}. */
-export interface ContinuationOutcomeInput {
-  readonly compactionId: string
-  readonly status: 'scheduled' | 'skipped'
-  readonly blockers?: readonly string[]
-  /** Decision time override (defaults to now). */
-  readonly at?: number
-}
-
 /** Live attempts keyed by session id. */
 const activeSummaries = new Map<string, ActiveSummary>()
 /** Last classified failure keyed by session id. */
 const lastFailures = new Map<string, CompactionFailure>()
-/** Manual continuation decisions keyed by session id. */
-const continuationOutcomes = new Map<string, ContinuationOutcome>()
+/** Active in-memory sidechat session ids created for agentic compaction (skipped by automatic compaction). */
+const activeCompactionSidechats = new Set<string>()
 
 /**
  * Read the compaction id of one bracket record.
@@ -163,27 +145,24 @@ export function lastCompactionFailure(sessionId: string): CompactionFailure | un
   return lastFailures.get(sessionId)
 }
 
-/** Record the read-only outcome of the manual handoff continuation decision. */
-export function recordContinuationOutcome(sessionId: string, outcome: ContinuationOutcomeInput): void {
-  continuationOutcomes.set(
-    sessionId,
-    Object.freeze({
-      compactionId: outcome.compactionId,
-      status: outcome.status,
-      blockers: Object.freeze([...(outcome.blockers ?? [])]),
-      at: outcome.at ?? Date.now(),
-    }),
-  )
+/** Mark a sidechat session id as an internal compaction worker so automatic compaction ignores it. */
+export function markCompactionSidechat(sessionId: string): void {
+  activeCompactionSidechats.add(sessionId)
 }
 
-/** Read the latest continuation decision for one session, if this process made one. */
-export function continuationOutcome(sessionId: string): ContinuationOutcome | null {
-  return continuationOutcomes.get(sessionId) ?? null
+/** Clear an internal compaction sidechat session id once its lifecycle finishes. */
+export function unmarkCompactionSidechat(sessionId: string): void {
+  activeCompactionSidechats.delete(sessionId)
+}
+
+/** Whether a session id belongs to an active internal compaction sidechat. */
+export function isCompactionSidechat(sessionId: string): boolean {
+  return activeCompactionSidechats.has(sessionId)
 }
 
 /** Test-only reset; keeps unit tests independent. */
 export function resetLiveRegistry(): void {
   activeSummaries.clear()
   lastFailures.clear()
-  continuationOutcomes.clear()
+  activeCompactionSidechats.clear()
 }

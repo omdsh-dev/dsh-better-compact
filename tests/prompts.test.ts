@@ -1,64 +1,121 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import * as promptsModule from '../src/prompts.ts'
 import {
-  CHECKPOINT_SECTIONS,
-  GOAL_SECTIONS,
-  HANDOFF_SECTIONS,
-  HANDOFF_TITLE,
+  PROMPT_VARIABLES,
+  SUMMARY_CLOSE_TAG,
+  SUMMARY_OPEN_TAG,
+  SUMMARY_PREFIX,
+  agenticHandoffInstruction,
+  agenticNudgeFinal,
+  agenticNudgeFirst,
+  assertSummaryNonEmpty,
   assertSummaryStructure,
   buildCustomInstruction,
-  buildInstruction,
-  composeHandoffDocument,
-  continuationText,
   customPromptVariables,
   detectSummaryMode,
-  goalInstruction,
+  expandCustomPrompt,
+  frameHandoffSummary,
   handoffInstruction,
-  redactSecrets,
-  renderStateBlock,
 } from '../src/prompts.ts'
 
-const validGoal = ['# Goal checkpoint', ...CHECKPOINT_SECTIONS.map((heading) => `${heading}\n- fact`)].join('\n')
-const validHandoff = [HANDOFF_TITLE, ...CHECKPOINT_SECTIONS.map((heading) => `${heading}\n- fact`)].join('\n')
+test('SUMMARY_PREFIX and frameHandoffSummary wrap blocks with default or custom prefix', () => {
+  assert.equal(
+    SUMMARY_PREFIX,
+    'Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:',
+  )
+  assert.equal(SUMMARY_OPEN_TAG, '<compacted-summary>')
+  assert.equal(SUMMARY_CLOSE_TAG, '</compacted-summary>')
 
-test('goal and handoff share the unified 5-section structure and core rules', () => {
-  assert.equal(GOAL_SECTIONS, CHECKPOINT_SECTIONS)
-  assert.equal(HANDOFF_SECTIONS, CHECKPOINT_SECTIONS)
-  assert.equal(CHECKPOINT_SECTIONS.length, 5)
-  const goal = goalInstruction()
-  const handoff = handoffInstruction()
-  for (const heading of CHECKPOINT_SECTIONS) {
-    assert.ok(goal.includes(heading), `goal missing ${heading}`)
-    assert.ok(handoff.includes(heading), `handoff missing ${heading}`)
-  }
-  assert.ok(handoff.includes(HANDOFF_TITLE))
-  assert.equal(handoff.includes('## Current State'), false)
-  assert.equal(handoff.includes('## Suggested Skills'), false)
-  for (const instruction of [goal, handoff]) {
-    assert.ok(instruction.includes('<compacted-summary>'))
-    assert.ok(instruction.includes('[modified]'))
-    assert.ok(instruction.includes('[read]'))
-    assert.ok(instruction.includes('[searched]'))
-    assert.ok(instruction.includes('[done/verified]'))
-    assert.ok(instruction.includes('ruled-out dead ends'))
-    assert.ok(instruction.includes('retained recent conversation tail'))
-    assert.ok(instruction.includes('Timeline'))
-    assert.ok(instruction.includes('Never mark incomplete work complete'))
-  }
+  const framedDefault = frameHandoffSummary([{ type: 'text', text: 'summary body' }])
+  assert.deepEqual(framedDefault, [
+    { type: 'text', text: `${SUMMARY_PREFIX}\n\n<compacted-summary>` },
+    { type: 'text', text: 'summary body' },
+    { type: 'text', text: '</compacted-summary>' },
+  ])
+
+  const framedBlankPrefix = frameHandoffSummary([{ type: 'text', text: 'body' }], '   ')
+  assert.equal((framedBlankPrefix[0] as { text: string }).text, `${SUMMARY_PREFIX}\n\n<compacted-summary>`)
+
+  const framedCustom = frameHandoffSummary(
+    [
+      { type: 'text', text: 'caption' },
+      { type: 'image', attachment: { id: 'img-1' } },
+    ],
+    'Custom handoff header:',
+  )
+  assert.deepEqual(framedCustom, [
+    { type: 'text', text: 'Custom handoff header:\n\n<compacted-summary>' },
+    { type: 'text', text: 'caption' },
+    { type: 'image', attachment: { id: 'img-1' } },
+    { type: 'text', text: '</compacted-summary>' },
+  ])
 })
 
-test('renderStateBlock includes authoritative goal, timeline, todos, questions, jobs and children without list truncation', () => {
-  const todos = Array.from({ length: 45 }, (_, index) => ({ content: `todo ${index}`, status: 'pending' }))
-  const block = renderStateBlock(
+test('handoffInstruction matches the concise codex checkpoint prompt with merge rule and no redaction clause', () => {
+  const text = handoffInstruction()
+  assert.ok(text.includes('You are performing a CONTEXT CHECKPOINT COMPACTION.'))
+  assert.ok(text.includes('Current progress and key decisions made'))
+  assert.ok(text.includes('Important context, constraints, or user preferences'))
+  assert.ok(text.includes('What remains to be done (clear next steps)'))
+  assert.ok(text.includes('Any critical data, examples, or references needed to continue'))
+  assert.ok(text.includes('Output only the checkpoint text: do not call any tool.'))
+  assert.ok(text.includes('<compacted-summary>'))
+  assert.equal(/redact|secret|credential/i.test(text), false)
+})
+
+test('agenticHandoffInstruction targets exact path with timestamp, staleness warning, suggested skills, and no redaction clause', () => {
+  const target = '/home/user/.dsh/cache/better-compact/handoffs/sess-1/handoff_v3.md'
+  const iso = '2026-12-25T08:00:00.000Z'
+  const text = agenticHandoffInstruction(target, iso)
+  assert.ok(text.includes(target))
+  assert.ok(text.includes(iso))
+  assert.ok(text.includes('Do NOT save it in the current workspace'))
+  assert.ok(text.includes('every claim was true then but may have moved on'))
+  assert.ok(text.includes('Suggested skills'))
+  assert.ok(text.includes('reference them by path or URL'))
+  assert.ok(text.includes('<compacted-summary>'))
+  assert.equal(/redact|secret|credential/i.test(text), false)
+
+  // Default timestamp falls back to an ISO timestamp when omitted.
+  const withDefaultDate = agenticHandoffInstruction(target)
+  assert.match(withDefaultDate, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)
+})
+
+test('agenticNudgeFirst and agenticNudgeFinal name the exact target path', () => {
+  const target = '/tmp/dsh/cache/better-compact/handoffs/s1/handoff_v1.md'
+  const first = agenticNudgeFirst(target)
+  const final = agenticNudgeFinal(target)
+  assert.ok(first.includes(target))
+  assert.match(first, /wrap up/i)
+  assert.ok(final.includes(target))
+  assert.match(final, /FINAL WARNING/)
+  assert.match(final, /terminated/i)
+})
+
+test('assertSummaryNonEmpty and assertSummaryStructure check only non-empty text (no heading validation)', () => {
+  assert.doesNotThrow(() => assertSummaryNonEmpty('Free-form summary with no H2 headings at all.'))
+  assert.doesNotThrow(() => assertSummaryStructure('Just one line of notes.', 'handoff'))
+  assert.throws(() => assertSummaryNonEmpty(''), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'BETTER_COMPACT_STRUCTURE')
+    return true
+  })
+  assert.throws(() => assertSummaryNonEmpty('   \n\t '), /empty/)
+  assert.throws(() => assertSummaryNonEmpty(null), /empty/)
+  assert.throws(() => assertSummaryStructure('   ', 'pre-handoff'), /empty/)
+})
+
+test('customPromptVariables exposes handoffPath alongside timeline and session variables', () => {
+  assert.ok(PROMPT_VARIABLES.some((entry) => entry.token === 'handoffPath'))
+  const vars = customPromptVariables(
     {
       goal: {
         id: 'goal-1',
         revision: 1,
-        objective: 'Ship 0.3 Timeline support',
+        objective: 'Finish compaction refactor',
         phase: 'active',
-        roundsStarted: 2,
-        maxGoalRounds: 8,
-        blockedReason: undefined,
+        roundsStarted: 1,
+        maxGoalRounds: 5,
       },
       timeline: {
         activeTreeId: 'tree-1',
@@ -66,262 +123,101 @@ test('renderStateBlock includes authoritative goal, timeline, todos, questions, 
         trees: [
           {
             id: 'tree-1',
-            title: 'Compact prompt refresh',
-            description: 'Streamline sections and support Timeline',
+            title: 'Plan A',
+            description: '',
             status: 'active',
             active: true,
-            total: 3,
-            done: 1,
-            unfinished: 2,
-            paused: 0,
-            blocked: 1,
-          },
-          {
-            id: 'tree-2',
-            title: 'Follow-up docs',
-            description: '',
-            status: 'pending',
-            active: false,
-            total: 2,
+            total: 1,
             done: 0,
-            unfinished: 2,
+            unfinished: 1,
             paused: 0,
             blocked: 0,
           },
         ],
         activeTasks: [
           {
-            id: 'g-1',
+            id: 't-1',
             parent: null,
-            title: 'Core engine',
+            title: 'Do work',
             status: 'active',
             done: [0, 1],
-            priority: 'P0',
+            priority: null,
             note: '',
             details: '',
           },
-          {
-            id: 't-1',
-            parent: 'g-1',
-            title: 'Read Timeline projection',
-            status: 'done',
-            done: [1, 1],
-            priority: 'P0',
-            note: 'Uses getProjections',
-            details: 'Verified against DSH 0.3',
-          },
-          {
-            id: 't-2',
-            parent: 'g-1',
-            title: 'Update prompts',
-            status: 'active',
-            done: [2, 4],
-            priority: 'P1',
-            note: 'Unified 5 sections',
-            details: '',
-          },
         ],
-        openAnnotations: [
-          {
-            id: 'ann-1',
-            targetKind: 'task',
-            targetTree: 'tree-1',
-            targetTask: 't-2',
-            text: 'Keep headings in English',
-          },
-          {
-            id: 'ann-2',
-            targetKind: 'tree',
-            targetTree: 'tree-1',
-            text: 'Pause before pushing',
-            requestedAction: 'pause',
-          },
-        ],
-        hasPendingPause: true,
-        error: null,
-      },
-      todos,
-      questions: [
-        { callId: 'call-1', state: 'continued', questions: [{ id: 'q1', question: 'Which provider?' }] },
-      ],
-      jobs: [{ id: 'bash-1', kind: 'bash', label: 'npm test', status: 'running' }],
-      children: [{ id: 'child-1', depth: 1, label: 'child preset better-compact' }],
-    },
-    'goal',
-  )
-  assert.match(block.text, /phase active, rounds 2\/8/)
-  assert.match(block.text, /Ship 0\.3 Timeline support/)
-  assert.match(block.text, /Active tree tree-1 \(active, 1\/3 leaves done\): Compact prompt refresh/)
-  assert.match(block.text, /Other tree tree-2 \(pending, 0\/2 leaves done, 2 unfinished\): Follow-up docs/)
-  assert.match(block.text, /- \[active\] g-1 \(P0\): Core engine/)
-  assert.match(block.text, /  - \[done\] t-1 \(P0\): Read Timeline projection — Uses getProjections \| details: Verified against DSH 0\.3/)
-  assert.match(block.text, /  - \[active\] t-2 \(P1\) \[2\/4\]: Update prompts — Unified 5 sections/)
-  assert.match(block.text, /annotation ann-1 \(tree=tree-1 task=t-2\): Keep headings in English/)
-  assert.match(block.text, /annotation ann-2 \(tree=tree-1\) \[REQUESTED ACTION: PAUSE\]: Pause before pushing/)
-  assert.match(block.text, /Timeline pause request is pending/)
-  assert.match(block.text, /\[pending\] todo 0/)
-  assert.match(block.text, /\[pending\] todo 44/)
-  assert.equal(block.text.includes('more todos omitted'), false)
-  assert.match(block.text, /callId call-1 \(continued\): Which provider\?/)
-  assert.match(block.text, /bash-1 \(bash, running\): npm test/)
-  assert.match(block.text, /child-1 \(depth 1\)/)
-})
-
-test('renderStateBlock warns about paused goals, paused timeline trees, and missing goal state', () => {
-  const paused = renderStateBlock(
-    {
-      goal: { id: 'g', revision: 1, objective: 'Paused objective', phase: 'paused', roundsStarted: 1, maxGoalRounds: 2 },
-      timeline: {
-        activeTreeId: 'tree-1',
-        activeTreeStatus: 'paused',
-        trees: [
-          {
-            id: 'tree-1',
-            title: 'Paused tree',
-            description: '',
-            status: 'paused',
-            active: true,
-            total: 1,
-            done: 0,
-            unfinished: 1,
-            paused: 1,
-            blocked: 0,
-          },
-        ],
-        activeTasks: [],
         openAnnotations: [],
         hasPendingPause: false,
-        error: 'storage read warning',
+        error: null,
       },
     },
-    'goal',
-  )
-  assert.match(paused.text, /Do not resume it, re-arm it, or claim completion/)
-  assert.match(paused.text, /active Timeline task tree is paused/)
-  assert.match(paused.text, /Timeline error: storage read warning/)
-  const none = renderStateBlock({ goal: null }, 'goal')
-  assert.match(none.text, /No authoritative goal is set/)
-  const unavailable = renderStateBlock({ goal: null, goalError: 'not live' }, 'goal')
-  assert.match(unavailable.text, /Goal state unavailable: not live/)
-})
-
-test('customPromptVariables exposes timeline alongside existing variables', () => {
-  const empty = customPromptVariables({ goal: null, timeline: null })
-  assert.equal(empty.timeline, '(no active timeline)')
-  const populated = customPromptVariables({
-    goal: null,
-    timeline: {
-      activeTreeId: 'tree-1',
-      activeTreeStatus: 'active',
-      trees: [
-        {
-          id: 'tree-1',
-          title: 'Plan A',
-          description: '',
-          status: 'active',
-          active: true,
-          total: 1,
-          done: 0,
-          unfinished: 1,
-          paused: 0,
-          blocked: 0,
-        },
-      ],
-      activeTasks: [
-        {
-          id: 't-1',
-          parent: null,
-          title: 'Do work',
-          status: 'active',
-          done: [0, 1],
-          priority: null,
-          note: '',
-          details: '',
-        },
-      ],
-      openAnnotations: [],
-      hasPendingPause: false,
-      error: null,
+    {
+      sessionId: 'sess-42',
+      handoffPath: '/tmp/dsh/cache/better-compact/handoffs/sess-42/handoff_v2.md',
+      target: { provider: 'openai', model: 'gpt-5' },
+      policy: { thresholdRatio: 0.8, retainRatio: 0.16 },
+      now: new Date('2026-12-25T10:00:00.000Z'),
     },
-  })
-  assert.match(populated.timeline, /Active tree tree-1/)
-  assert.match(populated.timeline, /- \[active\] t-1: Do work/)
-  assert.match(buildCustomInstruction('Timeline:\n{{timeline}}', populated), /Active tree tree-1/)
-})
-
-test('buildInstruction appends full authoritative state at the end with no budget note', () => {
-  const state = renderStateBlock({ goal: null, todos: [{ content: 'x', status: 'pending' }] }, 'goal')
-  const full = buildInstruction('goal', state)
-  assert.ok(full.startsWith(goalInstruction()))
-  assert.ok(full.indexOf('## Authoritative state at compaction time') > full.indexOf('## Next Actions'))
-  assert.match(full, /\[pending\] x/)
-  assert.equal(full.includes('## Budget note'), false)
-})
-
-test('assertSummaryStructure is fail-closed for the unified 5-section contract', () => {
-  assert.doesNotThrow(() => assertSummaryStructure(validGoal, 'goal'))
-  assert.doesNotThrow(() => assertSummaryStructure(validHandoff, 'handoff'))
-  assert.throws(() => assertSummaryStructure('', 'goal'), /empty/)
-  assert.throws(() => assertSummaryStructure('# only a title', 'goal'), /missing required sections/)
-  assert.throws(
-    () => assertSummaryStructure(validHandoff.replace(HANDOFF_TITLE, '# Something else'), 'handoff'),
-    /must start with/,
   )
-})
+  assert.equal(vars.handoffPath, '/tmp/dsh/cache/better-compact/handoffs/sess-42/handoff_v2.md')
+  assert.equal(vars.session, 'sess-42')
+  assert.equal(vars.model, 'openai/gpt-5')
+  assert.equal(vars.date, '2026-12-25T10:00:00.000Z')
+  assert.match(vars.timeline, /Active tree tree-1/)
 
-test('detectSummaryMode proves only DSH 0.3 structures and native format', () => {
-  assert.equal(detectSummaryMode(validGoal), 'goal')
-  assert.equal(detectSummaryMode(validHandoff), 'handoff')
+  const expanded = buildCustomInstruction('Save to {{handoffPath}} for {{session}} ({{unknown}})', vars)
   assert.equal(
-    detectSummaryMode('## Primary Request and Intent\nx\n## Critical Context\ny'),
-    'native',
+    expanded,
+    'Save to /tmp/dsh/cache/better-compact/handoffs/sess-42/handoff_v2.md for sess-42 ({{unknown}})',
   )
-  // Legacy 8/10-section checkpoints are no longer matched.
-  assert.equal(detectSummaryMode('## Current Goal and Unresolved Requests\n- old'), null)
-  assert.equal(detectSummaryMode(`${HANDOFF_TITLE}\n## Suggested Skills\n- old`), null)
-  assert.equal(detectSummaryMode('some old summary without headings'), null)
+
+  // Values are never recursively expanded.
+  assert.equal(expandCustomPrompt('{{a}}', { a: '{{b}}', b: 'nope' }), '{{b}}')
+  assert.throws(() => buildCustomInstruction('   ', vars), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'BETTER_COMPACT_PROMPT')
+    return true
+  })
+})
+
+test('detectSummaryMode recognizes explicit metadata, native preamble, SUMMARY_PREFIX, custom prefix, and compacted tags', () => {
+  assert.equal(detectSummaryMode('anything', { mode: 'agentic-handoff' }), 'agentic-handoff')
+  assert.equal(detectSummaryMode('anything', { mode: 'pre-handoff' }), 'pre-handoff')
+
+  const nativeFramed =
+    'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context.\n\n<compacted-summary>\nfoo\n</compacted-summary>'
+  assert.equal(detectSummaryMode(nativeFramed), 'native')
+  assert.equal(detectSummaryMode('## Primary Request and Intent\nx\n## Critical Context\ny'), 'native')
+
+  const handoffFramed = `${SUMMARY_PREFIX}\n\n<compacted-summary>\nProgress notes\n</compacted-summary>`
+  assert.equal(detectSummaryMode(handoffFramed), 'handoff')
+  assert.equal(detectSummaryMode('raw summary', { checkpointText: handoffFramed }), 'handoff')
+
+  assert.equal(
+    detectSummaryMode('My custom header:\n\n<compacted-summary>\nbody\n</compacted-summary>', {
+      customSummaryPrefix: 'My custom header:',
+    }),
+    'custom',
+  )
+  assert.equal(detectSummaryMode('<compacted-summary>\nbody\n</compacted-summary>'), 'handoff')
+  assert.equal(detectSummaryMode('plain text with no markers'), null)
   assert.equal(detectSummaryMode(undefined), null)
 })
 
-test('redactSecrets removes recognizable credentials and leaves normal text', () => {
-  const raw = [
-    'key sk-abcdefghijklmnopqrstuvwx and token ghp_abcdefghijklmnopqrstuvwxyz0123',
-    'aws AKIAABCDEFGHIJKLMNOP',
-    'Authorization: Bearer abcdefghijklmnopqrstuvwxyz.1234',
-    'password="hunter2hunter2"',
-    '-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----',
-    'normal text: file /tmp/x and error ENOENT',
-  ].join('\n')
-  const redacted = redactSecrets(raw)
-  assert.equal(redacted.includes('sk-abcdefghijklmnopqrstuvwx'), false)
-  assert.equal(redacted.includes('ghp_abcdefghijklmnopqrstuvwxyz0123'), false)
-  assert.equal(redacted.includes('AKIAABCDEFGHIJKLMNOP'), false)
-  assert.equal(redacted.includes('abcdefghijklmnopqrstuvwxyz.1234'), false)
-  assert.equal(redacted.includes('hunter2hunter2'), false)
-  assert.equal(redacted.includes('MIIE...'), false)
-  assert.match(redacted, /\[REDACTED PRIVATE KEY\]/)
-  assert.match(redacted, /normal text: file \/tmp\/x and error ENOENT/)
-})
-
-test('composeHandoffDocument carries the real path and a single title', () => {
-  const document = composeHandoffDocument({
-    body: `${HANDOFF_TITLE}\n\n## Progress & Status\n- [in-progress] x`,
-    path: '/tmp/dsh-better-compact-abc/session.md',
-    createdAt: '2026-10-28T00:00:00.000Z',
-    sessionId: 'session-1',
-  })
-  assert.equal(document.startsWith(`${HANDOFF_TITLE}\n`), true)
-  assert.equal(document.match(/# Session Handoff/g)!.length, 1)
-  assert.match(document, /Handoff file: \/tmp\/dsh-better-compact-abc\/session\.md/)
-  assert.match(document, /Session: session-1/)
-  assert.match(document, /self-contained|convenience copy/)
-  assert.match(document, /## Progress & Status/)
-})
-
-test('continuationText is an ordinary same-session instruction', () => {
-  const text = continuationText({ shadowedSeqs: [1, 2, 3] }, '/tmp/handoff.md')
-  assert.match(text, /Continue the same task in this session/)
-  assert.match(text, /\/tmp\/handoff\.md/)
-  assert.match(text, /Do not create or switch sessions/)
-  assert.match(text, /3 history items/)
+test('removed legacy helpers (secret redaction, 5-heading contract, auto-continuation, state block) are not exported', () => {
+  const exports = promptsModule as Record<string, unknown>
+  for (const removed of [
+    'redactSecrets',
+    'redactContentBlocks',
+    'CHECKPOINT_SECTIONS',
+    'GOAL_SECTIONS',
+    'HANDOFF_SECTIONS',
+    'HANDOFF_TITLE',
+    'goalInstruction',
+    'renderStateBlock',
+    'buildInstruction',
+    'composeHandoffDocument',
+    'continuationText',
+  ]) {
+    assert.equal(removed in exports, false, `${removed} should be removed`)
+  }
 })

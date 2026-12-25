@@ -32,13 +32,13 @@ setGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 const { render, fireEvent, act } = await import('@testing-library/react')
 const client = await import('../src/client/index.tsx')
 const { zh } = await import('../src/client/locales/zh.ts')
-const { DEFAULT_CUSTOM_PROMPT } = await import('../src/client/sections.tsx')
+const { DEFAULT_AGENTIC_CUSTOM_PROMPT, DEFAULT_CUSTOM_PROMPT } = await import('../src/client/sections.tsx')
 const { collapseDetails } = await import('../src/client/controls.tsx')
 
 const Entry = client.BetterCompactConfigEntry
 
 const baseValue = (): Record<string, unknown> => ({
-  mode: 'goal',
+  mode: 'handoff',
   auto: true,
   thresholdRatio: 0.8,
   headroomTokens: 100,
@@ -49,6 +49,9 @@ const baseValue = (): Record<string, unknown> => ({
   summarizationModel: '',
   reasoningEffort: '',
   customPrompt: '',
+  customPlacement: 'handoff',
+  customGenerator: 'oneshot',
+  customSummaryPrefix: '',
   cachePriority: false,
   summaryImage: false,
   compactionRetries: 1,
@@ -222,7 +225,9 @@ async function mount(options: MountOptions = {}) {
       // The listbox only exists after the trigger's state update flushes, so the
       // two clicks cannot share one act() scope.
       await act(async () => { fireEvent.click(node); await Promise.resolve() })
-      const option = container.querySelector('[role="option"][data-value="' + String(value) + '"]')
+      const option = Array.from(container.querySelectorAll('[role="option"]')).find(
+        (candidate) => candidate.getAttribute('data-value') === String(value),
+      )
       assert.ok(option, 'missing option ' + String(value))
       await act(async () => { fireEvent.click(option as HTMLElement); await Promise.resolve() })
       await flush()
@@ -287,18 +292,20 @@ async function mount(options: MountOptions = {}) {
   }
 }
 
-const plan = { mode: 'goal', thresholdRatio: 0.8, headroomTokens: 100, retainRatio: 0.16, retainTokens: undefined, maxTokens: undefined }
+const plan = { mode: 'handoff', thresholdRatio: 0.8, headroomTokens: 100, retainRatio: 0.16, retainTokens: undefined, maxTokens: undefined }
 
-test('custom default prompt mirrors goalInstruction exactly', async () => {
+test('custom default prompts mirror handoffInstruction and agenticHandoffInstruction exactly', async () => {
   const prompts = await import('../src/prompts.ts')
-  assert.equal(DEFAULT_CUSTOM_PROMPT, (prompts as any).goalInstruction())
+  assert.equal(DEFAULT_CUSTOM_PROMPT, prompts.handoffInstruction())
+  assert.equal(DEFAULT_AGENTIC_CUSTOM_PROMPT, prompts.agenticHandoffInstruction('{{handoffPath}}', '{{date}}'))
 })
 
-for (const mode of ['native', 'goal', 'handoff']) {
+for (const mode of ['native', 'handoff', 'pre-handoff', 'agentic-handoff', 'agentic-pre-handoff']) {
   for (const retainMode of ['ratio', 'tokens']) {
     test('process graph saves ' + mode + ' with ' + retainMode + ' retention through one explicit CAS mutation', async () => {
-      const ui = await mount({ value: { ...plan, mode: mode === 'goal' ? 'native' : 'goal', maxTokens: 50 } })
+      const ui = await mount({ value: { ...plan, mode: mode === 'handoff' ? 'native' : 'handoff', maxTokens: 50 } })
       const graph = ui.by('process-editor')
+      assert.equal(ui.countBy('mode-card'), 6, 'all six compaction mode cards are rendered')
       assert.equal(graph.querySelectorAll('[data-bc-section]').length >= 3, true)
       assert.equal(graph.querySelectorAll('[data-bc="runtime-preview"], [data-bc="draft-preview-line"]').length, 0)
       await ui.change('thresholdRatio', '65')
@@ -336,45 +343,62 @@ for (const mode of ['native', 'goal', 'handoff']) {
   }
 }
 
-test('custom mode requires a prompt, inserts variables, warns on unknown tokens and saves mode+customPrompt', async () => {
-  const ui = await mount({ value: { ...plan, mode: 'goal' } })
+test('custom mode requires a prompt, configures placement/generator/prefix, inserts {{handoffPath}} and saves atomically', async () => {
+  const ui = await mount({ value: { ...plan, mode: 'handoff' } })
   await ui.clickElement(ui.modeCard('custom'))
-  assert.match(ui.inputValue('customPrompt'), /## Next Actions/)
-  assert.match(ui.inputValue('customPrompt'), /acting as a compaction engine/)
-  for (const section of ['## Goal & Requests', '## Constraints & Decisions', '## Progress & Status', '## Files & Codebase Context', '## Next Actions']) {
-    assert.ok(ui.inputValue('customPrompt').includes(section), section)
-  }
-  assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, false, 'the goal default is a valid starting prompt')
-  assert.match(ui.text(ui.by('process-result')), /你的摘要 \+ 近期原文/)
+  assert.match(ui.inputValue('customPrompt'), /CONTEXT CHECKPOINT COMPACTION/)
+  assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, false, 'the handoff default is a valid starting prompt')
+  assert.match(ui.text(ui.by('process-result')), /近期原文 \+ 末尾自定义摘要/)
+  await ui.change('customPlacement', 'pre-handoff')
+  assert.match(ui.text(ui.by('process-result')), /前置自定义摘要 \+ 近期原文/)
+  await ui.change('customGenerator', 'agentic')
+  assert.match(ui.inputValue('customPrompt'), /AGENTIC CONTEXT CHECKPOINT COMPACTION/)
+  assert.match(ui.inputValue('customPrompt'), /\{\{handoffPath\}\}/)
   await ui.change('customPrompt', '')
   assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, true, 'clearing the prefilled prompt blocks saving')
-  await ui.clickElement(ui.by('prompt-variable-goal'))
-  assert.equal(ui.inputValue('customPrompt'), '{{goal}}')
+  await ui.clickElement(ui.by('prompt-variable-handoffPath'))
+  assert.equal(ui.inputValue('customPrompt'), '{{handoffPath}}')
   await ui.clickElement(ui.by('prompt-variable-timeline'))
-  assert.equal(ui.inputValue('customPrompt'), '{{goal}}{{timeline}}')
-  await ui.change('customPrompt', 'Keep {{todos}} and {{unknown}}')
+  assert.equal(ui.inputValue('customPrompt'), '{{handoffPath}}{{timeline}}')
+  await ui.change('customPrompt', 'Write to {{handoffPath}} with {{todos}} and {{unknown}}')
   assert.match(ui.text(ui.by('prompt-warning')), /\{\{unknown\}\}/)
+  await ui.change('customSummaryPrefix', 'Custom lead-in:')
   assert.equal((ui.by('save-button') as HTMLButtonElement).disabled, false)
   await ui.click('save-button')
   assert.equal(ui.value().mode, 'custom')
-  assert.equal(ui.value().customPrompt, 'Keep {{todos}} and {{unknown}}')
+  assert.equal(ui.value().customPrompt, 'Write to {{handoffPath}} with {{todos}} and {{unknown}}')
+  assert.equal(ui.value().customPlacement, 'pre-handoff')
+  assert.equal(ui.value().customGenerator, 'agentic')
+  assert.equal(ui.value().customSummaryPrefix, 'Custom lead-in:')
   assert.ok(ui.calls[0]?.ops.some((op) => op.path[0] === 'mode' && op.value === 'custom'))
-  assert.ok(ui.calls[0]?.ops.some((op) => op.path[0] === 'customPrompt' && op.value === 'Keep {{todos}} and {{unknown}}'))
+  assert.ok(ui.calls[0]?.ops.some((op) => op.path[0] === 'customPlacement' && op.value === 'pre-handoff'))
+  assert.ok(ui.calls[0]?.ops.some((op) => op.path[0] === 'customGenerator' && op.value === 'agentic'))
+  assert.ok(ui.calls[0]?.ops.some((op) => op.path[0] === 'customSummaryPrefix' && op.value === 'Custom lead-in:'))
   ui.dispose()
 })
 
 test('custom prefill only fills an empty prompt and never overwrites a saved prompt', async () => {
-  const saved = await mount({ value: { ...plan, mode: 'goal', customPrompt: 'Keep my prompt' } })
+  const saved = await mount({ value: { ...plan, mode: 'handoff', customPrompt: 'Keep my prompt' } })
   await saved.clickElement(saved.modeCard('custom'))
   assert.equal(saved.inputValue('customPrompt'), 'Keep my prompt')
+  await saved.change('customGenerator', 'agentic')
+  assert.equal(saved.inputValue('customPrompt'), 'Keep my prompt', 'switching generator never overwrites user prompt')
   saved.dispose()
-  const blank = await mount({ value: { ...plan, mode: 'goal', customPrompt: '' } })
+  const blank = await mount({ value: { ...plan, mode: 'handoff', customPrompt: '' } })
   await blank.clickElement(blank.modeCard('custom'))
-  assert.match(blank.inputValue('customPrompt'), /## Next Actions/)
-  await blank.clickElement(blank.modeCard('goal'))
+  assert.match(blank.inputValue('customPrompt'), /CONTEXT CHECKPOINT COMPACTION/)
+  await blank.clickElement(blank.modeCard('handoff'))
   await blank.clickElement(blank.modeCard('custom'))
-  assert.match(blank.inputValue('customPrompt'), /## Next Actions/)
+  assert.match(blank.inputValue('customPrompt'), /CONTEXT CHECKPOINT COMPACTION/)
   blank.dispose()
+})
+
+test('legacy stored mode "goal" maps cleanly to handoff without marking the page dirty', async () => {
+  const ui = await mount({ value: { ...plan, mode: 'goal' } })
+  assert.equal(ui.modeCard('handoff').getAttribute('aria-checked'), 'true')
+  assert.equal(ui.page().getAttribute('data-settings-dirty'), 'false')
+  assert.equal(ui.by('process-result').getAttribute('data-mode-result'), 'handoff')
+  ui.dispose()
 })
 
 test('capacity handles edit the same draft with keyboard and stay in sync with the numeric ranges', async () => {
@@ -712,9 +736,21 @@ test('process presentation preserves the client locale contract', async () => {
   assert.ok(graph.includes('Trigger and retention'))
   const aria = ui.modeCard('native').getAttribute('aria-label') ?? ''
   assert.equal(aria.startsWith('Host native'), true)
-  await ui.clickElement(ui.modeCard('handoff'))
-  assert.ok(ui.text(ui.container.querySelector('[data-mode-flow="handoff"]')).includes('Handoff body'))
+  await ui.clickElement(ui.modeCard('agentic-handoff'))
+  const agenticSvg = ui.container.querySelector('[data-mode-flow="agentic-handoff"]')
+  assert.ok(ui.text(agenticSvg).includes('In-memory Sidechat agent'))
+  assert.ok(ui.text(agenticSvg).includes('Write handoff_v{n}.md'))
   assert.equal(ui.calls.length, 0)
+  ui.dispose()
+})
+
+test('reasoningEffort copy distinguishes session-model inheritance from custom-model defaults', async () => {
+  const ui = await mount({ value: plan })
+  assert.match(ui.html(), /继承会话当前的思考强度以保 KV 缓存/)
+  assert.match(ui.text(ui.control('reasoningEffort')), /继承会话当前强度/)
+  await ui.change('summaryRoute', JSON.stringify(['p', 'm']))
+  assert.match(ui.html(), /指定其他摘要模型且留空时，使用该模型的默认思考强度/)
+  assert.match(ui.text(ui.control('reasoningEffort')), /模型默认（low）/)
   ui.dispose()
 })
 
@@ -724,7 +760,7 @@ test('summary image switch reflects the saved draft and explains itself through 
   assert.ok(row, 'the summary-image row is rendered')
   assert.match(ui.text(row), /压缩结果以图片传给模型/)
   assert.equal(ui.control('summaryImage').checked, true)
-  assert.match(ui.control('summaryImage').getAttribute('title') ?? '', /仅在目标增强与自定义模式下可选/)
+  assert.match(ui.control('summaryImage').getAttribute('title') ?? '', /所有增强模式均支持/)
   assert.equal(ui.control('summaryImage').disabled, false)
   ui.dispose()
   const off = await mount({ value: plan })
@@ -745,12 +781,14 @@ test('summary image switch patches the draft and saves through one atomic mutati
   ui.dispose()
 })
 
-test('checkpoint image layout controls show the measured defaults and disable with the image off', async () => {
+test('checkpoint image layout controls show the measured defaults, use px units, and disable with the image off', async () => {
   const ui = await mount({ value: { ...plan, summaryImage: true } })
   assert.equal(ui.inputValue('summaryImageFontSize'), '12')
   assert.equal(ui.inputValue('summaryImageLineHeight'), '17')
   assert.equal(ui.inputValue('summaryImagePadding'), '22')
   assert.equal(ui.control('summaryImagePageIndex').checked, false)
+  const units = Array.from(ui.by('checkpoint-image').querySelectorAll('.dsh-bc-unit')).map((node) => node.textContent)
+  assert.deepEqual(units, ['px', 'px', 'px'])
   await ui.change('summaryImageFontSize', '10')
   await ui.click('save-button')
   assert.equal(ui.calls.length, 1)
@@ -764,14 +802,12 @@ test('checkpoint image layout controls show the measured defaults and disable wi
   off.dispose()
 })
 
-test('summary image switch is disabled whenever the mode cannot attach an image', async () => {
-  for (const mode of ['handoff', 'native']) {
-    const ui = await mount({ value: { ...plan, mode, summaryImage: true } })
-    assert.equal(ui.control('summaryImage').disabled, true, mode + ' must disable the switch')
-    assert.equal(ui.control('summaryImage').checked, true, mode + ' keeps the stored value')
-    ui.dispose()
-  }
-  for (const mode of ['goal', 'custom']) {
+test('summary image switch is enabled in all 5 enhanced modes and disabled only in native mode', async () => {
+  const nativeUi = await mount({ value: { ...plan, mode: 'native', summaryImage: true } })
+  assert.equal(nativeUi.control('summaryImage').disabled, true, 'native must disable the switch')
+  assert.equal(nativeUi.control('summaryImage').checked, true, 'native keeps the stored value')
+  nativeUi.dispose()
+  for (const mode of ['handoff', 'pre-handoff', 'agentic-handoff', 'agentic-pre-handoff', 'custom']) {
     const ui = await mount({ value: { ...plan, mode, customPrompt: mode === 'custom' ? 'Keep {{todos}}' : '' } })
     assert.equal(ui.control('summaryImage').disabled, false, mode + ' must allow the switch')
     ui.dispose()

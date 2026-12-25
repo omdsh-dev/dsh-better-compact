@@ -41,6 +41,9 @@ function baseDraft(patch: Partial<ConfigDraft> = {}): ConfigDraft {
   return {
     mode: 'native',
     customPrompt: '',
+    customPlacement: 'handoff',
+    customGenerator: 'oneshot',
+    customSummaryPrefix: '',
     provider: '',
     model: '',
     effort: '',
@@ -88,6 +91,9 @@ function basePolicy(patch: Partial<PolicyDraft> = {}): PolicyDraft {
 const STORED = {
   mode: 'native',
   customPrompt: '',
+  customPlacement: 'handoff',
+  customGenerator: 'oneshot',
+  customSummaryPrefix: '',
   summarizationProvider: '',
   summarizationModel: '',
   reasoningEffort: '',
@@ -113,6 +119,9 @@ const INVALID_CASES: [string, Partial<ConfigDraft>, string[]][] = [
   ['an unknown mode', { mode: 'weird' }, ['mode']],
   ['a blank custom instruction', { mode: 'custom', customPrompt: '   ' }, ['customPrompt']],
   ['an over-long instruction', { customPrompt: 'x'.repeat(8001) }, ['customPrompt']],
+  ['an invalid custom placement', { customPlacement: 'invalid' as any }, ['customPlacement']],
+  ['an invalid custom generator', { customGenerator: 'invalid' as any }, ['customGenerator']],
+  ['an over-long custom summary prefix', { customSummaryPrefix: 'x'.repeat(4001) }, ['customSummaryPrefix']],
   // A trigger the page cannot read also breaks the retention comparison.
   ['a missing trigger ratio', { thresholdRatio: '' }, ['thresholdRatio', 'retainRatio']],
   ['a trigger ratio of one', { thresholdRatio: '1' }, ['thresholdRatio']],
@@ -265,10 +274,30 @@ const OP_CASES: [string, ConfigDraft, Record<string, unknown>, unknown[]][] = [
   ],
   [
     'a mode change',
-    baseDraft({ mode: 'goal' }),
+    baseDraft({ mode: 'handoff' }),
     STORED,
     [
-      { op: 'set', path: ['mode'], value: 'goal' },
+      { op: 'set', path: ['mode'], value: 'handoff' },
+      { op: 'unset', path: ['retainTokens'] },
+      { op: 'set', path: ['retainRatio'], value: 0.16 },
+    ],
+  ],
+  [
+    'custom placement, generator, and summary prefix changes',
+    baseDraft({
+      mode: 'custom',
+      customPrompt: 'Write handoff to {{handoffPath}}',
+      customPlacement: 'pre-handoff',
+      customGenerator: 'agentic',
+      customSummaryPrefix: 'Custom lead:',
+    }),
+    STORED,
+    [
+      { op: 'set', path: ['mode'], value: 'custom' },
+      { op: 'set', path: ['customPrompt'], value: 'Write handoff to {{handoffPath}}' },
+      { op: 'set', path: ['customPlacement'], value: 'pre-handoff' },
+      { op: 'set', path: ['customGenerator'], value: 'agentic' },
+      { op: 'set', path: ['customSummaryPrefix'], value: 'Custom lead:' },
       { op: 'unset', path: ['retainTokens'] },
       { op: 'set', path: ['retainRatio'], value: 0.16 },
     ],
@@ -385,6 +414,9 @@ test('draftFromValue normalizes a stored value into string fields', () => {
   const draft = draftFromValue({
     mode: 'handoff',
     customPrompt: 'do it',
+    customPlacement: 'pre-handoff',
+    customGenerator: 'agentic',
+    customSummaryPrefix: 'Prefix:',
     summarizationProvider: 'p',
     summarizationModel: 'm',
     reasoningEffort: 'high',
@@ -401,6 +433,9 @@ test('draftFromValue normalizes a stored value into string fields', () => {
   assert.deepEqual(draft, {
     mode: 'handoff',
     customPrompt: 'do it',
+    customPlacement: 'pre-handoff',
+    customGenerator: 'agentic',
+    customSummaryPrefix: 'Prefix:',
     provider: 'p',
     model: 'm',
     effort: 'high',
@@ -421,6 +456,7 @@ test('draftFromValue normalizes a stored value into string fields', () => {
     compactionRetries: '2',
     maxOverflowRetries: '3',
   })
+  assert.equal(draftFromValue({ mode: 'goal' }).mode, 'handoff')
   assert.deepEqual(draftFromValue(null), baseDraft({
     mode: '',
     thresholdRatio: '',
@@ -433,12 +469,12 @@ test('draftFromValue normalizes a stored value into string fields', () => {
 })
 
 test('validateModelSelection only reports an advertised-effort mismatch', () => {
-  const routed = baseDraft({ mode: 'goal', provider: 'p', model: 'm', effort: 'low' })
+  const routed = baseDraft({ mode: 'handoff', provider: 'p', model: 'm', effort: 'low' })
   assert.deepEqual(validateModelSelection(routed, ROUTES, true), [])
   assert.deepEqual(validateModelSelection(baseDraft({ mode: 'native', provider: 'p', model: 'm', effort: 'low' }), ROUTES, true), [])
   assert.deepEqual(validateModelSelection(baseDraft({ provider: 'p', model: 'm', effort: '' }), ROUTES, true), [])
   assert.deepEqual(validateModelSelection(routed, ROUTES, false), [])
-  const unsupported = validateModelSelection(baseDraft({ mode: 'goal', provider: 'q', model: 'n', effort: 'low' }), ROUTES, true)
+  const unsupported = validateModelSelection(baseDraft({ mode: 'handoff', provider: 'q', model: 'n', effort: 'low' }), ROUTES, true)
   assert.deepEqual(unsupported.map((error) => error.field), ['reasoningEffort'])
   assert.ok(unsupported[0]?.message.includes('q'))
   assert.ok(unsupported[0]?.message.includes('low'))
@@ -446,22 +482,22 @@ test('validateModelSelection only reports an advertised-effort mismatch', () => 
 
 test('validateModelSelection follows a policy route and the inspected target', () => {
   const draft = baseDraft({
-    mode: 'goal',
+    mode: 'handoff',
     effort: 'high',
     policies: [basePolicy({ summaryMode: 'custom', summarizationProvider: 'q', summarizationModel: 'n' })],
   })
   assert.deepEqual(validateModelSelection(draft, ROUTES, true).map((error) => error.field), ['policies.0.summarizationModel'])
   assert.deepEqual(
-    validateModelSelection(baseDraft({ mode: 'goal', effort: 'high' }), ROUTES, true, { provider: 'q', model: 'n' }).map((error) => error.field),
+    validateModelSelection(baseDraft({ mode: 'handoff', effort: 'high' }), ROUTES, true, { provider: 'q', model: 'n' }).map((error) => error.field),
     ['reasoningEffort'],
   )
   assert.deepEqual(
-    validateModelSelection(baseDraft({ mode: 'goal', effort: 'high' }), ROUTES, true, { provider: 'p', model: 'm' }),
+    validateModelSelection(baseDraft({ mode: 'handoff', effort: 'high' }), ROUTES, true, { provider: 'p', model: 'm' }),
     [],
   )
   // A policy that already covers the inspected target is not checked twice.
   assert.deepEqual(
-    validateModelSelection(baseDraft({ mode: 'goal', effort: 'high', policies: [basePolicy()] }), ROUTES, true, { provider: 'p', model: 'm' }),
+    validateModelSelection(baseDraft({ mode: 'handoff', effort: 'high', policies: [basePolicy()] }), ROUTES, true, { provider: 'p', model: 'm' }),
     [],
   )
 })

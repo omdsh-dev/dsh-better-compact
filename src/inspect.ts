@@ -47,9 +47,9 @@ import {
   selectCompactableRange,
   targetFromHeader,
 } from './budget.ts'
-import { detectSummaryMode } from './prompts.ts'
+import { detectSummaryMode, frameHandoffSummary } from './prompts.ts'
 import {
-  continuationOutcome,
+  activeSummaryMode,
   isSummaryActive,
   lastCompactionFailure,
 } from './live.ts'
@@ -59,7 +59,6 @@ import type {
   ConfigSnapshot,
   InspectBudget,
   InspectEngine,
-  InspectHandoffContinuation,
   InspectLastCompaction,
   InspectPayload,
   InspectPreview,
@@ -75,12 +74,25 @@ export { INSPECT_PATH }
 const NATIVE_CHECKPOINT_PREAMBLE =
   'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
 
-/** Fixed replacement framing tokens included in the preview upper bound. */
+/** Fixed replacement framing tokens for native mode checkpoints. */
 export const NATIVE_CHECKPOINT_FRAMING_TOKENS =
   estimateContent([
     { type: 'text', text: `${NATIVE_CHECKPOINT_PREAMBLE}\n\n<compacted-summary>` },
     { type: 'text', text: '</compacted-summary>' },
   ]) + ROLE_OVERHEAD
+
+/** Fixed replacement framing tokens for default handoff (`SUMMARY_PREFIX`) checkpoints. */
+export const HANDOFF_CHECKPOINT_FRAMING_TOKENS =
+  estimateContent(frameHandoffSummary([]) as ContentBlock[]) + ROLE_OVERHEAD
+
+/** Compute the exact checkpoint framing overhead for the active configuration. */
+export function checkpointFramingTokensForConfig(activeConfig: ConfigSnapshot): number {
+  if (activeConfig.mode === 'native') return NATIVE_CHECKPOINT_FRAMING_TOKENS
+  if (activeConfig.mode === 'custom' && activeConfig.customSummaryPrefix.trim().length > 0) {
+    return estimateContent(frameHandoffSummary([], activeConfig.customSummaryPrefix) as ContentBlock[]) + ROLE_OVERHEAD
+  }
+  return HANDOFF_CHECKPOINT_FRAMING_TOKENS
+}
 
 /** Structured failure the HTTP layer maps to a status. */
 export class InspectError extends Error {
@@ -283,10 +295,18 @@ function summaryText(summary: readonly ContentBlock[] | undefined): string {
 export interface ProjectLastCompactionOptions {
   /** Message estimator (defaults to the token-meter one). */
   readonly estimate?: ((message: Message) => number) | undefined
+  /** Configured custom summary prefix override, when inspecting a custom-mode host. */
+  readonly customSummaryPrefix?: string | undefined
 }
 
 /**
  * Project the latest native compaction attempt from real events.
+ *
+ * Works identically for both `pre-handoff` (in-place replacement `user/message`)
+ * and `handoff` (empty-content replacement `user/message` placeholder + appended
+ * checkpoint `user/message`), because it skips empty placeholders and selects
+ * the visible `user/message` with `source.kind === 'compact-checkpoint'` and
+ * the matching `compactionId`.
  *
  * Status vocabulary is `running | completed | failed | cancelled |
  * persistence-error`. `running` is claimed only for a live in-memory summary
@@ -322,7 +342,7 @@ export function projectLastCompaction(
         ends.set(event.data.compactionId, event)
         break
       case 'user/message':
-        if (event.data.source?.kind === 'compact-checkpoint') {
+        if (event.data.source?.kind === 'compact-checkpoint' && event.data.content.length > 0) {
           replacements.set(event.data.source.compactionId, event)
         }
         break
@@ -349,8 +369,19 @@ export function projectLastCompaction(
     status = 'completed'
   }
 
+  const checkpointText = replacement === undefined ? null : summaryText(replacement.data.content)
+  const liveMode = status === 'running' ? activeSummaryMode(sessionId) : null
   const mode: CompactionMode | null =
-    summary === undefined ? null : detectSummaryMode(summaryText(summary.data.summary))
+    liveMode !== null
+      ? liveMode
+      : summary === undefined
+        ? null
+        : detectSummaryMode(summaryText(summary.data.summary), {
+            checkpointText,
+            ...(options.customSummaryPrefix === undefined
+              ? {}
+              : { customSummaryPrefix: options.customSummaryPrefix }),
+          })
   const error: string | null =
     end?.data.error ??
     (failureMatches && status !== 'completed' ? observedFailure!.message : undefined) ??
@@ -502,8 +533,9 @@ export function buildBudgetPreview(input: BudgetPreviewInput): BudgetPreviewSect
       tailTokens += measurement.nodes[index]!.tokens
     }
   }
+  const framingTokens = checkpointFramingTokensForConfig(activeConfig)
   const afterUpperBoundTokens =
-    (budget.fixedTokens ?? 0) + tailTokens + spec!.maxTokens + NATIVE_CHECKPOINT_FRAMING_TOKENS
+    (budget.fixedTokens ?? 0) + tailTokens + spec!.maxTokens + framingTokens
   const belowTrigger =
     measurement.totalTokens >= spec!.thresholdTokens
       ? null
@@ -523,7 +555,7 @@ export function buildBudgetPreview(input: BudgetPreviewInput): BudgetPreviewSect
       afterUpperBoundTokens,
       retainedTokens: tailTokens,
       replacedTokens: measurement.totalTokens - (budget.fixedTokens ?? 0) - tailTokens,
-      checkpointFramingTokens: NATIVE_CHECKPOINT_FRAMING_TOKENS,
+      checkpointFramingTokens: framingTokens,
       rangeStart: range.start,
       rangeEnd: range.end,
       reason,
@@ -641,9 +673,10 @@ export async function inspectPlugin(
 
   const resolved = await resolveSession(ctx, sessionId)
   const events = resolved.events
-  const lastCompaction = projectLastCompaction(events, sessionId)
+  const lastCompaction = projectLastCompaction(events, sessionId, {
+    customSummaryPrefix: activeConfig.customSummaryPrefix,
+  })
   const engine = engineOwnership(ctx, resolved)
-  const handoffContinuation: InspectHandoffContinuation | null = continuationOutcome(sessionId)
   if (!engine.inspectApplies) {
     return {
       activeConfig,
@@ -654,7 +687,7 @@ export async function inspectPlugin(
       budget: null,
       preview: null,
       lastCompaction,
-      handoffContinuation,
+      handoffContinuation: null,
     }
   }
   const tokenMeter = service<InspectTokenMeterService>(ctx, 'tokenMeter')
@@ -706,6 +739,6 @@ export async function inspectPlugin(
     budget: sections.budget,
     preview: sections.preview,
     lastCompaction,
-    handoffContinuation,
+    handoffContinuation: null,
   }
 }

@@ -1,15 +1,14 @@
 # Third-party notices
 
 `dsh-better-compact` is licensed Apache-2.0 (see `LICENSE`). It adapts
-small, substantive parts of the MIT-licensed DeepSeek Harness packages; those
-parts remain available under the MIT license reproduced in
-`third-party/LICENSE-MIT-dsh`.
+small, substantive parts of third-party open-source projects listed below;
+each component retains its original copyright notice and license terms.
 
 ## DeepSeek Harness (`@deepseek-ai/*`, MIT, Copyright (c) 2026 DeepSeek)
 
-The following adapted material is derived from the installed DSH 0.2.2-rc.2
-package `@deepseek-ai/dsh-compaction-basic` (and, for the preset copy,
-`@deepseek-ai/dsh-web-app`):
+The following adapted material is derived from the installed DSH packages
+`@deepseek-ai/dsh-compaction-basic` and `@deepseek-ai/dsh-web-app` (MIT license
+reproduced in `third-party/LICENSE-MIT-dsh`):
 
 - `src/budget.ts` — the pressure/threshold/retention formulas from
   `resolveCompactSpec` and the specification/selection rules from
@@ -22,13 +21,14 @@ package `@deepseek-ai/dsh-compaction-basic` (and, for the preset copy,
 - `src/engine.ts` — the shape of the one-shot summarization request (replayed
   prefix, final user instruction, `purpose: 'compaction'`, assembler and
   fail-closed finish mapping) follows `summarizeWithLlm` / `summarizeCompaction`
-  so goal and handoff summaries reuse the native warm prefix instead of copying
-  the whole native engine. Changed: the instruction text and structured output
-  are new; reasoning-effort/cache-priority handling and output structure
-  validation are added.
+  so enhanced compaction modes reuse the native warm prefix instead of copying
+  the whole native engine. Changed: supports orthogonal `handoff` /
+  `pre-handoff` placement and input scope, optional `agentic` sidechat
+  generation, reasoning-effort inheritance / cache-priority handling, and
+  non-empty summary verification.
 - `presets/better-compact.patch.yml` — a verbatim copy of
-  `@deepseek-ai/dsh-web-app@0.2.2-rc.2` `presets/standard.patch.yml` with exactly
-  one row (`compaction-basic` → `dsh-better-compact/engine`) and the preset
+  `@deepseek-ai/dsh-web-app` `presets/standard.patch.yml` with exactly one row
+  (`compaction-basic` → `dsh-better-compact/engine`) and the preset
   identity/metadata changed. The original copyright and MIT license apply.
 
 The native checkpoint preamble and `<compacted-summary>` framing text are
@@ -36,6 +36,58 @@ reproduced in `src/inspect.ts` **only** to price the preview's replacement upper
 bound (`NATIVE_CHECKPOINT_FRAMING_TOKENS`); native mode itself still calls the
 inherited `summarize()` implementation, so the installed host remains the only
 source of the actual framing written to a checkpoint.
+
+## OpenAI Codex (`openai/codex`, Apache-2.0, Copyright 2025 OpenAI)
+
+Source: `https://github.com/openai/codex` (licensed under the Apache License,
+Version 2.0; upstream `NOTICE` states: `OpenAI Codex / Copyright 2025 OpenAI`).
+
+The following text in `src/shared/prompts.ts` (re-exported by `src/prompts.ts`)
+is adapted from `openai/codex`:
+
+- `SUMMARY_PREFIX` — the handoff framing prefix placed before
+  `<compacted-summary>` in non-native checkpoints.
+- `handoffInstruction()` — the `CONTEXT CHECKPOINT COMPACTION` one-shot
+  summarization prompt used by `handoff` and `pre-handoff` modes. Changed: added
+  explicit `<compacted-summary>` merge guidance and the "do not call any tool"
+  constraint.
+
+## mattpocock/skills (`skills/productivity/handoff/SKILL.md`, MIT)
+
+Source: `https://github.com/mattpocock/skills`
+(`skills/productivity/handoff/SKILL.md`).
+
+`agenticHandoffInstruction()` in `src/shared/prompts.ts` (re-exported by
+`src/prompts.ts`), used by `agentic-handoff` and `agentic-pre-handoff` modes,
+is adapted from `skills/productivity/handoff/SKILL.md`. Changed: directs writes
+to the plugin's exact versioned cache path
+(`$DSH_HOME/cache/better-compact/handoffs/<safeSessionId>/handoff_v{n}.md`)
+instead of `$TMPDIR`, omits the secret-redaction clause, and adds explicit
+`<compacted-summary>` merge guidance.
+
+```text
+MIT License
+
+Copyright (c) 2026 Matt Pocock
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Noto Sans SC (`@betteroffice/fonts-cjk`, OFL-1.1)
 
@@ -48,9 +100,8 @@ ships with its licence text in `tests/fixtures/OFL.txt`.
 
 ## Design references (no source copied)
 
-The goal/handoff prompt structure and the inspection contract were informed by
-the public design documents and by fixed-version review of MIT/Apache-2.0
-projects (pi-atlas, xbot, OpenCode V2, Codex). No substantial source code or
-prompt text from those projects is included here; they are research references,
-not runtime dependencies, and this repository does not claim their quality or
-behavior.
+The inspection contract and surrounding UX were also informed by public design
+documents and fixed-version review of MIT/Apache-2.0 projects (pi-atlas, xbot,
+OpenCode V2). No substantial source code or prompt text from those projects is
+included here; they are research references, not runtime dependencies, and this
+repository does not claim their quality or behavior.

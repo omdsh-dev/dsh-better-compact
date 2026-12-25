@@ -14,7 +14,6 @@ import {
   type ConfigSnapshot,
   type InspectBudget,
   type InspectEngine,
-  type InspectHandoffContinuation,
   type InspectLastCompaction,
   type InspectPayload,
   type InspectPreview,
@@ -149,6 +148,10 @@ export function BetterCompactPage(props: BetterCompactPageProps): React.ReactEle
         : pluginInspect.status === 'error'
           ? pluginInspect.error
           : null
+  const inspectInitialLoading =
+    selectedId === ''
+      ? pluginInspect.status === 'loading'
+      : sessionInspect.status === 'loading'
   const inspectLoading =
     selectedId === ''
       ? pluginInspect.status === 'loading' || pluginInspect.status === 'refreshing'
@@ -158,8 +161,6 @@ export function BetterCompactPage(props: BetterCompactPageProps): React.ReactEle
   const budget: InspectBudget | null = engineApplies === false ? null : dataPayload !== null && dataPayload !== undefined ? dataPayload.budget ?? null : null
   const preview: InspectPreview | null = engineApplies === false ? null : dataPayload !== null && dataPayload !== undefined ? dataPayload.preview ?? null : null
   const lastCompaction: InspectLastCompaction | null = dataPayload !== null && dataPayload !== undefined ? dataPayload.lastCompaction ?? null : null
-  const handoffContinuation: InspectHandoffContinuation | null =
-    dataPayload !== null && dataPayload !== undefined ? dataPayload.handoffContinuation ?? null : null
   const diagnostics: readonly string[] =
     dataPayload !== null && dataPayload !== undefined && Array.isArray(dataPayload.diagnostics) ? dataPayload.diagnostics : []
 
@@ -193,7 +194,7 @@ export function BetterCompactPage(props: BetterCompactPageProps): React.ReactEle
   const dirty = draft !== null && !equalDraft(draft, currentDraft)
   const draftErrors: readonly DraftError[] = draft === null ? [] : validateDraft(draft)
   const projection: ProjectedBudget | null =
-    draft !== null && draftErrors.length === 0 && engineApplies !== false && inspectError === null && !inspectLoading
+    draft !== null && draftErrors.length === 0 && engineApplies !== false && inspectError === null && !inspectInitialLoading
       ? projectDraftBudget(draft, budget)
       : null
   const baseErrors: DraftError[] = [...draftErrors]
@@ -292,7 +293,6 @@ export function BetterCompactPage(props: BetterCompactPageProps): React.ReactEle
     budget,
     preview,
     record: lastCompaction,
-    continuation: handoffContinuation,
     diagnostics,
     inspectError,
     inspectLoading,

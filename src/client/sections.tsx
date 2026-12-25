@@ -7,18 +7,20 @@
 import React from 'react'
 import {
   MAX_CUSTOM_PROMPT_CHARS,
+  MAX_CUSTOM_SUMMARY_PREFIX_CHARS,
   PROMPT_VARIABLES,
+  type CompactionGenerator,
   type CompactionMode,
+  type CompactionPlacement,
   type ConfigSnapshot,
   type InspectBudget,
   type InspectEngine,
-  type InspectHandoffContinuation,
   type InspectLastCompaction,
   type InspectPreview,
   type ModelRoute,
   type PromptToken,
 } from '../shared/contract.ts'
-import { goalInstruction } from '../shared/prompts.ts'
+import { SUMMARY_PREFIX, agenticHandoffInstruction, handoffInstruction } from '../shared/prompts.ts'
 import { DEFAULT_RETAIN_RATIO, POLICY_NUMBERS, policyDraft, type ConfigDraft, type PolicyDraft } from './draft.ts'
 import { useFontAsset } from './font.ts'
 import { t } from './locales/index.ts'
@@ -60,8 +62,11 @@ export type FieldErrorFn = (field: string) => string | undefined
 /** Draft patch the sections push back into the page draft store. */
 export type DraftPatch = (patch: Partial<ConfigDraft>) => void
 
-/** Goal-mode default instruction; custom mode starts from this template (shared with host). */
-export const DEFAULT_CUSTOM_PROMPT = goalInstruction()
+/** One-shot handoff default instruction; custom mode starts from this template (shared with host). */
+export const DEFAULT_CUSTOM_PROMPT = handoffInstruction()
+
+/** Agentic handoff default instruction template with `{{handoffPath}}` and `{{date}}` placeholders. */
+export const DEFAULT_AGENTIC_CUSTOM_PROMPT = agenticHandoffInstruction('{{handoffPath}}', '{{date}}')
 
 /** Variables inserted by the custom-mode editor; keep in sync with prompts.ts. */
 export const PROMPT_MAX_CHARS = MAX_CUSTOM_PROMPT_CHARS
@@ -79,6 +84,7 @@ const VARIABLE_LABEL_KEYS: Readonly<Record<PromptToken, MessageKey>> = Object.fr
   model: 'variableModel',
   trigger: 'variableTrigger',
   retain: 'variableRetain',
+  handoffPath: 'variableHandoffPath',
 })
 
 const UNKNOWN_PROMPT_TOKEN = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g
@@ -355,14 +361,23 @@ export function CapacitySection(props: CapacitySectionProps): React.ReactElement
 
 export interface PromptEditorProps {
   value: string
+  placement: CompactionPlacement
+  generator: CompactionGenerator
+  summaryPrefix: string
   disabled?: boolean
   error?: string
+  placementError?: string
+  generatorError?: string
+  summaryPrefixError?: string
   onChange: (value: string) => void
+  onPlacementChange: (placement: CompactionPlacement) => void
+  onGeneratorChange: (generator: CompactionGenerator) => void
+  onSummaryPrefixChange: (prefix: string) => void
 }
 
-/** Custom-mode instruction editor with one-click variable insertion. */
+/** Custom-mode strategy, prompt, and optional summary prefix editor. */
 export function PromptEditor(props: PromptEditorProps): React.ReactElement {
-  const { value, disabled, error } = props
+  const { value, placement, generator, summaryPrefix, disabled, error, placementError, generatorError, summaryPrefixError } = props
   const ref = React.useRef<HTMLTextAreaElement | null>(null)
   const known = new Set<string>(PROMPT_VARIABLES.map((entry) => entry.token))
   const unknown = [...new Set([...String(value).matchAll(UNKNOWN_PROMPT_TOKEN)].map((match) => match[1]).filter((token): token is string => typeof token === 'string' && !known.has(token)))]
@@ -387,6 +402,48 @@ export function PromptEditor(props: PromptEditorProps): React.ReactElement {
     <Section name="prompt" dataBc="prompt" title={processText('promptTitle')}
       aside={<span className="dsh-bc-chip">{processText('promptRequired')}</span>}>
       <p className="dsh-bc-note">{processText('promptIntro')}</p>
+      <div className="dsh-bc-rows">
+        <SettingRow label={t('customPlacement')} desc={t('customPlacementHelp')}>
+          {() => (
+            <fieldset className="dsh-bc-retain-choice">
+              <legend className="dsh-bc-sr-only">{t('customPlacement')}</legend>
+              <div className="dsh-bc-segmented" data-bc="custom-placement">
+                {([
+                  ['handoff', t('customPlacementHandoff')],
+                  ['pre-handoff', t('customPlacementPreHandoff')],
+                ] as const).map(([option, label]) => (
+                  <label key={option} className="dsh-bc-segment" data-checked={placement === option}>
+                    <input type="radio" name="customPlacement" value={option} checked={placement === option}
+                      disabled={disabled} onChange={() => props.onPlacementChange(option)} />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
+        </SettingRow>
+        {placementError ? <p className="dsh-bc-error" role="alert">{placementError}</p> : null}
+        <SettingRow label={t('customGenerator')} desc={t('customGeneratorHelp')}>
+          {() => (
+            <fieldset className="dsh-bc-retain-choice">
+              <legend className="dsh-bc-sr-only">{t('customGenerator')}</legend>
+              <div className="dsh-bc-segmented" data-bc="custom-generator">
+                {([
+                  ['oneshot', t('customGeneratorOneshot')],
+                  ['agentic', t('customGeneratorAgentic')],
+                ] as const).map(([option, label]) => (
+                  <label key={option} className="dsh-bc-segment" data-checked={generator === option}>
+                    <input type="radio" name="customGenerator" value={option} checked={generator === option}
+                      disabled={disabled} onChange={() => props.onGeneratorChange(option)} />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
+        </SettingRow>
+        {generatorError ? <p className="dsh-bc-error" role="alert">{generatorError}</p> : null}
+      </div>
       <div className="dsh-bc-prompt-toolbar" role="toolbar" aria-label={processText('promptVariables')}>
         {PROMPT_VARIABLES.map((entry) => (
           <button key={entry.token} type="button" className="dsh-bc-chip dsh-bc-variable"
@@ -410,6 +467,20 @@ export function PromptEditor(props: PromptEditorProps): React.ReactElement {
         {unknown.length > 0 ? <span className="dsh-bc-warn" role="status" data-bc="prompt-warning">{processText('promptUnknown').replace('{tokens}', unknown.map((token) => '{{' + token + '}}').join(', '))}</span> : null}
       </div>
       {error ? <p className="dsh-bc-error" id="dsh-bc-custom-prompt-error" role="alert">{error}</p> : null}
+      <div className="dsh-bc-prompt-prefix" data-bc="custom-summary-prefix">
+        <label htmlFor="dsh-bc-custom-summary-prefix" className="dsh-bc-label">{t('customSummaryPrefix')}</label>
+        <p className="dsh-bc-caption">{t('customSummaryPrefixHelp')}</p>
+        <textarea id="dsh-bc-custom-summary-prefix" name="customSummaryPrefix" className="dsh-bc-textarea dsh-bc-textarea-compact"
+          rows={3} maxLength={MAX_CUSTOM_SUMMARY_PREFIX_CHARS} value={summaryPrefix} disabled={disabled}
+          placeholder={SUMMARY_PREFIX}
+          aria-invalid={summaryPrefixError ? true : undefined}
+          aria-describedby={summaryPrefixError ? 'dsh-bc-custom-summary-prefix-error' : undefined}
+          onChange={(event) => props.onSummaryPrefixChange(event.target.value)} />
+        <div className="dsh-bc-prompt-foot">
+          <span className="dsh-bc-caption dsh-bc-mono" data-bc="summary-prefix-counter">{t('customSummaryPrefixCounter', { count: String(summaryPrefix).length })}</span>
+        </div>
+        {summaryPrefixError ? <p className="dsh-bc-error" id="dsh-bc-custom-summary-prefix-error" role="alert">{summaryPrefixError}</p> : null}
+      </div>
       <p className="dsh-bc-caption">{processText('promptPrivacy')}</p>
     </Section>
   )
@@ -439,14 +510,28 @@ export interface ProcessEditorProps extends CapacitySectionProps {
 export function ProcessEditor(props: ProcessEditorProps): React.ReactElement {
   const { draft, disabled, projection: projected } = props
   const fieldError = props.fieldError
-  /** The image attachment only applies to the two summarising modes. */
-  const summaryImageApplies = draft.mode === 'goal' || draft.mode === 'custom'
+  /** The image attachment applies to all 5 enhanced (non-native) modes. */
+  const summaryImageApplies = draft.mode !== 'native'
   const changeMode = (mode: CompactionMode): void => {
     if (mode === 'custom' && String(draft.customPrompt).trim() === '') {
-      props.onDraft({ mode, customPrompt: DEFAULT_CUSTOM_PROMPT })
+      const template = draft.customGenerator === 'agentic' ? DEFAULT_AGENTIC_CUSTOM_PROMPT : DEFAULT_CUSTOM_PROMPT
+      props.onDraft({ mode, customPrompt: template })
       return
     }
     props.onDraft({ mode })
+  }
+  const changeCustomGenerator = (customGenerator: CompactionGenerator): void => {
+    const trimmed = String(draft.customPrompt).trim()
+    const isUntouchedDefault =
+      trimmed === '' ||
+      draft.customPrompt === DEFAULT_CUSTOM_PROMPT ||
+      draft.customPrompt === DEFAULT_AGENTIC_CUSTOM_PROMPT
+    if (isUntouchedDefault) {
+      const template = customGenerator === 'agentic' ? DEFAULT_AGENTIC_CUSTOM_PROMPT : DEFAULT_CUSTOM_PROMPT
+      props.onDraft({ customGenerator, customPrompt: template })
+      return
+    }
+    props.onDraft({ customGenerator })
   }
   return (
     <div className="dsh-bc-editor" data-bc="process-editor" data-bc-section="process">
@@ -476,21 +561,21 @@ export function ProcessEditor(props: ProcessEditorProps): React.ReactElement {
           <SettingRow label={t('summaryImageFontSize')} desc={t('summaryImageFontSizeHelp')}>
             {(labelId) => (
               <NumberField name="summaryImageFontSize" label={t('summaryImageFontSize')} value={draft.summaryImageFontSize}
-                min={9} labelledBy={labelId} inline={true} disabled={disabled || !draft.summaryImage} error={fieldError('summaryImageFontSize')}
+                min={9} unit="px" labelledBy={labelId} inline={true} disabled={disabled || !draft.summaryImage} error={fieldError('summaryImageFontSize')}
                 onChange={(summaryImageFontSize) => props.onDraft({ summaryImageFontSize })} />
             )}
           </SettingRow>
           <SettingRow label={t('summaryImageLineHeight')} desc={t('summaryImageLineHeightHelp')}>
             {(labelId) => (
               <NumberField name="summaryImageLineHeight" label={t('summaryImageLineHeight')} value={draft.summaryImageLineHeight}
-                min={12} labelledBy={labelId} inline={true} disabled={disabled || !draft.summaryImage} error={fieldError('summaryImageLineHeight')}
+                min={12} unit="px" labelledBy={labelId} inline={true} disabled={disabled || !draft.summaryImage} error={fieldError('summaryImageLineHeight')}
                 onChange={(summaryImageLineHeight) => props.onDraft({ summaryImageLineHeight })} />
             )}
           </SettingRow>
           <SettingRow label={t('summaryImagePadding')} desc={t('summaryImagePaddingHelp')}>
             {(labelId) => (
               <NumberField name="summaryImagePadding" label={t('summaryImagePadding')} value={draft.summaryImagePadding}
-                min={8} labelledBy={labelId} inline={true} disabled={disabled || !draft.summaryImage} error={fieldError('summaryImagePadding')}
+                min={8} unit="px" labelledBy={labelId} inline={true} disabled={disabled || !draft.summaryImage} error={fieldError('summaryImagePadding')}
                 onChange={(summaryImagePadding) => props.onDraft({ summaryImagePadding })} />
             )}
           </SettingRow>
@@ -513,7 +598,23 @@ export function ProcessEditor(props: ProcessEditorProps): React.ReactElement {
         </SettingRow>
       </Section>
       {draft.mode === 'custom'
-        ? <PromptEditor value={draft.customPrompt} disabled={disabled} error={fieldError('customPrompt')} onChange={(customPrompt) => props.onDraft({ customPrompt })} />
+        ? (
+          <PromptEditor
+            value={draft.customPrompt}
+            placement={draft.customPlacement}
+            generator={draft.customGenerator}
+            summaryPrefix={draft.customSummaryPrefix}
+            disabled={disabled}
+            error={fieldError('customPrompt')}
+            placementError={fieldError('customPlacement')}
+            generatorError={fieldError('customGenerator')}
+            summaryPrefixError={fieldError('customSummaryPrefix')}
+            onChange={(customPrompt) => props.onDraft({ customPrompt })}
+            onPlacementChange={(customPlacement) => props.onDraft({ customPlacement })}
+            onGeneratorChange={changeCustomGenerator}
+            onSummaryPrefixChange={(customSummaryPrefix) => props.onDraft({ customSummaryPrefix })}
+          />
+        )
         : null}
     </div>
   )
@@ -582,6 +683,7 @@ export interface ModelSectionProps {
 export function ModelSection(props: ModelSectionProps): React.ReactElement {
   const { draft, routes, route, disabled } = props
   const native = draft.mode === 'native'
+  const followingSession = draft.provider === '' && draft.model === ''
   const custom = draft.provider !== '' && !routes.some((entry) => entry.provider === draft.provider && entry.model === draft.model)
   const [customOpen, setCustomOpen] = React.useState(custom)
   const showCustom = custom || customOpen
@@ -621,13 +723,17 @@ export function ModelSection(props: ModelSectionProps): React.ReactElement {
         )}
       </SettingRow>
       {!native ? (
-        <SettingRow label={t('reasoningEffort')}>
+        <SettingRow label={t('reasoningEffort')} desc={followingSession ? t('reasoningEffortFollowHelp') : t('reasoningEffortOverrideHelp')}>
           {(labelId) => (
             <Field name="reasoningEffort" label={t('reasoningEffort')} labelledBy={labelId} error={props.fieldError('reasoningEffort')}>
               {(id, aria) => route ? (
                 <Select {...aria} id={id} name="reasoningEffort" value={draft.effort} disabled={disabled}
                   onChange={(event) => props.onDraft({ effort: event.target.value })}>
-                  <option value="">{route.defaultEffort ? t('modelDefaultWith', { effort: route.defaultEffort }) : t('modelDefault')}</option>
+                  <option value="">
+                    {followingSession
+                      ? t('effortFollowSession')
+                      : route.defaultEffort ? t('modelDefaultWith', { effort: route.defaultEffort }) : t('modelDefault')}
+                  </option>
                   {route.efforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
                   {draft.effort !== '' && !route.efforts.includes(draft.effort)
                     ? <option value={draft.effort}>{t('unsupportedEffortOption', { effort: draft.effort })}</option>
@@ -635,7 +741,7 @@ export function ModelSection(props: ModelSectionProps): React.ReactElement {
                 </Select>
               ) : (
                 <input {...aria} id={id} name="reasoningEffort" className="dsh-bc-input" value={draft.effort}
-                  disabled={disabled} placeholder={t('effortUnknownPlaceholder')}
+                  disabled={disabled} placeholder={followingSession ? t('effortFollowSessionPlaceholder') : t('effortUnknownPlaceholder')}
                   onChange={(event) => props.onDraft({ effort: event.target.value })} />
               )}
             </Field>
@@ -843,7 +949,6 @@ export interface StatusSectionProps extends RuntimeBudgetProps {
   sessionId?: string
   engine?: InspectEngine | null
   record?: InspectLastCompaction | null
-  continuation?: InspectHandoffContinuation | null
   diagnostics?: readonly string[]
   reasons?: readonly string[]
   inspectError?: string | null
@@ -873,15 +978,6 @@ export function StatusSection(props: StatusSectionProps): React.ReactElement {
                     <h4 className="dsh-bc-h4">{t('lastCompaction')}</h4>
                     <LastCompaction record={props.record} emptyText={t('noCompaction')} />
                   </div>
-                  {props.continuation ? (
-                    <div className="dsh-bc-continuation" data-bc="handoff-continuation">
-                      <h4 className="dsh-bc-h4">{t('handoffContinuation')}</h4>
-                      <p className="dsh-bc-note">{props.continuation.status === 'scheduled' ? t('continuationScheduled') : t('continuationSkipped')}</p>
-                      {props.continuation.blockers?.length
-                        ? <ul className="dsh-bc-bullets">{props.continuation.blockers.map((item, index) => <li key={index}>{item}</li>)}</ul>
-                        : null}
-                    </div>
-                  ) : null}
                 </React.Fragment>
               )}
         {reasons.length ? <Explain name="diagnostics-details" title={t('diagnosticsDetails', { count: reasons.length })}><ReasonList reasons={reasons} /></Explain> : null}

@@ -9,16 +9,17 @@
  *
  * Covered:
  *   - standalone bundle row mount: native compaction disabled, host engine live;
- *   - automatic pressure compaction with exact native event sequence;
+ *   - legacy `mode: 'goal'` transparently normalized to `'handoff'`;
+ *   - automatic pressure compaction in `handoff` mode (full-surface input ->
+ *     `[system, ...recentTail, checkpoint(SUMMARY_PREFIX + summary)]`);
  *   - inspect GET over the real Host webserver (200/400/404/405/no-store) and
  *     live/cold/unknown session semantics, with a read-only event-count check;
  *   - models GET over the same fence: the real host allowed-model catalog with
  *     advertised efforts, 401 unauthenticated, 405 for a write verb, no-store;
- *   - goal/todo state in the summary instruction and authoritative-state rules;
- *   - manual /compact success, failure mapping and no-op;
+ *   - manual /compact success in `pre-handoff` mode (no auto-continuation,
+ *     `handoffContinuation: null`, explicit `reasoningEffort`, `cachePriority: false`),
+ *     failure mapping, persistence-error, cancellation, and no-op;
  *   - automatic summary failure keeps the original surface and the turn;
- *   - handoff temp file (path/mode/read-back), embedded checkpoint, exactly one
- *     same-session continuation; deleting the file and replaying the session;
  *   - native mode equivalence: inherited summarizer, no effort/cache overrides;
  *   - preset path: the `better-compact` preset owns an isolated engine and the
  *     host engine does not double-compact;
@@ -31,7 +32,7 @@
 import assert from 'node:assert/strict'
 import semver from 'semver'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, writeFile, cp, symlink, rm, stat, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile, cp, symlink, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
@@ -145,7 +146,7 @@ standardPresetPatches[0].insert[0].config.plugins
     thresholdRatio: 0.5, headroomTokens: 50, retainTokens: 100, maxTokens: 100,
   }
 
-/** Initial row override: absolute retention + a small-capacity test route. */
+/** Initial row override: legacy `mode: 'goal'` normalizes to `'handoff'` in `readConfig()`. */
 const INITIAL_CONFIG = {
   mode: 'goal',
   auto: true,
@@ -198,9 +199,9 @@ await writeFile(
             name: '@deepseek-ai/dsh-host-authentication-token',
           },
           // 0.2.3's standard preset (and the shipped better-compact copy) mounts
-          // tool-cordis; the web composition provides these two host rows.
+          // tool-cordis; rc.2's cordis-host-runner provides cordisInspect and the
+          // Host inspect provider (the old tool-cordis/host row was removed).
           { id: 'cordis-host-runner', name: '@deepseek-ai/dsh-cordis-host-runner' },
-          { id: 'cordis-inspect-providers', name: '@deepseek-ai/dsh-tool-cordis/host' },
           {
             id: 'tool-ask-user',
             name: '@deepseek-ai/dsh-tool-ask-user',
@@ -217,40 +218,14 @@ await writeFile(
 const results = { passed: false, home, checks: [] }
 const check = (name) => results.checks.push(name)
 
+const SUMMARY_PREFIX_MARKER = 'Another language model started to solve this problem'
 const textBlock = (text) => [{ type: 'text', text }]
-const goalTemplate = () =>
-  [
-    '# Goal checkpoint',
-    '## Goal & Requests',
-    '- goal',
-    '## Constraints & Decisions',
-    '- constraints and decisions',
-    '## Progress & Status',
-    '- [done/verified] done',
-    '- [in-progress] wip',
-    '## Files & Codebase Context',
-    '- [read] package.json — package manifest',
-    '## Next Actions',
-    '- next',
-  ].join('\n')
-/** Deliberate credential in model output; redaction must remove it everywhere. */
-const HANDOFF_SECRET = 'sk-abcdefghijklmnopqrstuvwx123456'
 const handoffTemplate = () =>
   [
-    '# Session Handoff',
-    '## Goal & Requests',
-    '- objective',
-    '## Constraints & Decisions',
-    '- constraints and decisions',
-    '## Progress & Status',
-    '- [done/verified] done',
-    '- [in-progress] wip',
-    '## Files & Codebase Context',
-    '- [read] package.json — package manifest',
-    '## Next Actions',
-    '- next',
-    '## Redaction Probe',
-    `- leaked token: ${HANDOFF_SECRET}`,
+    '# Handoff Checkpoint',
+    '- Current progress: verified smoke setup and prior turns.',
+    '- Constraints: preserve exact native compaction transaction.',
+    '- Next steps: continue from the retained recent messages.',
   ].join('\n')
 const nativeTemplate = () =>
   [
@@ -284,7 +259,7 @@ const adapter = {
     id,
     name: id,
     inputModalities: ['text'],
-    context: { contextWindow: id === 'smaller' ? 30000 : llmState.contextWindow },
+    context: { contextWindow: id === 'smaller' ? 40000 : llmState.contextWindow },
     defaultMaxTokens: 64,
     reasoning: {
       efforts: [
@@ -312,7 +287,7 @@ const adapter = {
         return
       }
       const mode = llmState.summaryMode
-      const content = mode === 'handoff' ? handoffTemplate() : mode === 'native' ? nativeTemplate() : goalTemplate()
+      const content = mode === 'native' ? nativeTemplate() : handoffTemplate()
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: content } }
       yield {
@@ -553,7 +528,8 @@ function replacementFor(recorder, id) {
     (event) =>
       event.type === 'user/message' &&
       event.data.source?.kind === 'compact-checkpoint' &&
-      event.data.source.compactionId === id,
+      event.data.source.compactionId === id &&
+      event.data.content.length > 0,
   )
 }
 
@@ -565,20 +541,21 @@ function endFor(recorder, id) {
 
 let ctx
 try {
-  // ── Boot 1: goal mode, auto pressure, inspect, failure paths, save ────────
-  llmState.summaryMode = 'goal'
+  // ── Boot 1: legacy 'goal' -> 'handoff', auto pressure, inspect, failure paths, save ──
+  llmState.summaryMode = 'handoff'
   ctx = await boot()
   check('real-profile-boot')
 
   const companion = ctx.get('betterCompactConfig')
   assert.ok(companion, 'host companion service must exist')
-  assert.equal(companion.snapshot().mode, 'goal')
+  assert.equal(companion.snapshot().mode, 'handoff', 'legacy goal mode must normalize to handoff')
   assert.equal(companion.snapshot().retainTokens, 100)
   assert.equal(companion.snapshot().retainRatio, null)
   assert.ok(ctx.compaction, 'ctx.compaction must exist')
-  assert.equal(ctx.compaction.activeMode, 'goal')
+  assert.equal(ctx.compaction.activeMode, 'handoff')
   assert.equal(ctx.compaction.constructor.name, 'BetterCompactEngine')
   check('standalone-host-engine-mounted')
+  check('legacy-goal-migrates-to-handoff')
 
   const presets = await ctx.agentPresets.list()
   assert.ok(presets.some((entry) => entry.id === 'better-compact'), JSON.stringify(presets))
@@ -599,10 +576,11 @@ try {
     'requiresReload',
     'sessionId',
   ])
-  assert.equal(bare.json.activeConfig.mode, 'goal')
+  assert.equal(bare.json.activeConfig.mode, 'handoff')
   assert.equal(bare.json.requiresReload, false)
   assert.equal(bare.json.sessionId, null)
   assert.equal(bare.json.budget, null)
+  assert.equal(bare.json.handoffContinuation, null)
   check('inspect-plugin-state')
 
   // Models metadata: the real host allowed-model selection is the candidate
@@ -626,13 +604,13 @@ try {
   for (const preset of [null, 'better-compact', 'standard']) {
     const switched = preset === null ? await createHostAgent(ctx) : await createPresetAgent(ctx, preset)
     const recSwitch = record(ctx, switched)
-    llmState.scripted = [() => 's'.repeat(1200), () => 's'.repeat(15000), () => 't'.repeat(800), 'switched reply']
+    llmState.scripted = [() => 's'.repeat(1200), () => 's'.repeat(20000), () => 't'.repeat(800), 'switched reply']
     await runTurn(switched, recSwitch, 'seed switch history')
     await runTurn(switched, recSwitch, 'grow switch history below old threshold')
     await runTurn(switched, recSwitch, 'add a small retained tail')
     assert.equal(recSwitch.count('compaction/start'), 0)
     const before = ctx.tokenMeter.measure(switched.session)
-    assert.ok(before.totalTokens > 7500 && before.totalTokens < 15000, String(before.totalTokens))
+    assert.ok(before.totalTokens > 10000 && before.totalTokens < 15000, String(before.totalTokens))
     const offReserve = ctx.on('agent/request', async ({ agent }, next) => {
       const config = await next()
       return agent.id === switched.id && config.model === 'smaller' ? { ...config, maxTokens: 4096 } : config
@@ -647,7 +625,9 @@ try {
     if (preset !== 'standard') {
       const summary = summaryFor(recSwitch, lastCompactionStart(recSwitch).data.compactionId)
       assert.equal(summary.data.model, 'noop', 'the summary keeps the previous durable route')
-      assert.ok(ctx.tokenMeter.measure(switched.session, header).totalTokens < 7500)
+      const afterMeasure = ctx.tokenMeter.measure(switched.session, header)
+      const afterSwitch = afterMeasure.totalTokens
+      assert.ok(afterSwitch < 10000, `afterSwitch=${afterSwitch}`)
     }
     check('model-switch-proposed-header-' + (preset ?? 'host'))
     offReserve()
@@ -730,17 +710,28 @@ try {
   check('automatic-native-event-sequence')
   check('inspect-preview-matches-native-selection')
 
-  const instruction = llmState.compactionCalls.at(-1).messages.at(-1).content[0].text
-  assert.match(instruction, /Verify goal-aware compaction/)
-  assert.match(instruction, /## Goal & Requests/)
-  assert.equal(llmState.compactionCalls.at(-1).reasoningEffort, undefined)
-  check('goal-state-in-summary-instruction')
+  const autoCall = llmState.compactionCalls.at(-1)
+  const instruction = autoCall.messages.at(-1).content[0].text
+  assert.match(instruction, /CONTEXT CHECKPOINT COMPACTION/)
+  assert.equal(instruction.includes('Verify goal-aware compaction'), false, 'built-in handoff must not auto-inject authoritative state')
+  assert.equal(autoCall.reasoningEffort, undefined)
+  check('handoff-instruction-no-auto-state-injection')
+
+  const autoReplacement = replacementFor(recA, autoId)
+  const autoReplacementText = autoReplacement.data.content
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+  assert.ok(autoReplacementText.includes(SUMMARY_PREFIX_MARKER), 'handoff checkpoint must carry SUMMARY_PREFIX')
+  assert.ok(autoReplacementText.includes('<compacted-summary>'))
+  check('handoff-checkpoint-prefix-framing')
 
   const afterAuto = (await inspectHttp(ctx, agentA.id)).json
   assert.equal(afterAuto.lastCompaction.id, autoId)
   assert.equal(afterAuto.lastCompaction.status, 'completed')
   assert.equal(afterAuto.lastCompaction.trigger, 'automatic')
-  assert.equal(afterAuto.lastCompaction.mode, 'goal')
+  assert.equal(afterAuto.lastCompaction.mode, 'handoff')
+  assert.equal(afterAuto.handoffContinuation, null)
   assert.ok(afterAuto.lastCompaction.beforeTokens > 0)
   assert.equal(typeof afterAuto.lastCompaction.afterTokens, 'number')
   assert.ok(afterAuto.lastCompaction.durationMs >= 0)
@@ -828,7 +819,7 @@ try {
   await ctx.settings.update(
     'dsh-better-compact',
     {
-      mode: 'handoff',
+      mode: 'pre-handoff',
       auto: false,
       thresholdRatio: 0.5,
       reasoningEffort: 'high',
@@ -837,7 +828,7 @@ try {
     row.revision,
   )
   const saved = (await ctx.settings.describe()).find((entry) => entry.ns === 'dsh-better-compact')
-  assert.equal(saved.value.mode, 'handoff')
+  assert.equal(saved.value.mode, 'pre-handoff')
   assert.equal(saved.value.auto, false)
   assert.equal(saved.value.thresholdRatio, 0.5)
   let afterSave
@@ -847,23 +838,23 @@ try {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 20))
   }
   assert.equal(afterSave.requiresReload, true, 'a saved value must be reported as pending reload')
-  assert.equal(afterSave.activeConfig.mode, 'goal', 'the running engine keeps its frozen snapshot')
+  assert.equal(afterSave.activeConfig.mode, 'handoff', 'the running engine keeps its frozen snapshot')
   assert.equal(afterSave.activeConfig.auto, true)
   assert.equal(afterSave.activeConfig.thresholdRatio, 0.25)
-  assert.equal(ctx.compaction.activeMode, 'goal')
-  assert.equal(companion.current().mode, 'handoff', 'current() reads the live saved value')
+  assert.equal(ctx.compaction.activeMode, 'handoff')
+  assert.equal(companion.current().mode, 'pre-handoff', 'current() reads the live saved value')
   check('save-requires-reload-active-config')
 
   for (const recorder of [recA, recB, recC, recD]) recorder.dispose()
   await ctx.fiber.dispose()
   ctx = undefined
 
-  // ── Boot 2: handoff mode (auto off) + manual continuation + paused goal ──
+  // ── Boot 2: pre-handoff mode (auto off), manual /compact, no auto-continuation ──
   llmState.summaryMode = 'handoff'
   ctx = await boot()
-  assert.equal(ctx.get('betterCompactConfig').snapshot().mode, 'handoff')
+  assert.equal(ctx.get('betterCompactConfig').snapshot().mode, 'pre-handoff')
   assert.equal(ctx.get('betterCompactConfig').snapshot().auto, false)
-  assert.equal(ctx.compaction.activeMode, 'handoff')
+  assert.equal(ctx.compaction.activeMode, 'pre-handoff')
   assert.equal((await inspectHttp(ctx)).json.requiresReload, false)
   check('reload-applies-snapshot')
 
@@ -873,14 +864,6 @@ try {
   await runTurn(handoffAgent, recH, 'seed the handoff session')
   await runTurn(handoffAgent, recH, 'add handoff history one')
   await runTurn(handoffAgent, recH, 'add handoff history two')
-  ctx.goals.create(handoffAgent, { objective: 'Continue the file handoff', maxGoalRounds: 8 })
-  ctx.goals.disarm(handoffAgent)
-  handoffAgent.session.append('todo/write', {
-    todos: [
-      { content: 'Capture the authoritative state', status: 'completed' },
-      { content: 'Prove the checkpoint transaction', status: 'in_progress' },
-    ],
-  })
   const turnsBefore = recH.count('turn/start')
   const manual = await ctx.commands.execute(handoffAgent, '/compact', [], new AbortController().signal)
   assert.equal(manual.result.kind, 'success', JSON.stringify(manual))
@@ -893,92 +876,34 @@ try {
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('\n')
-  assert.match(handoffDocument, /# Session Handoff/)
-  const path = /Handoff file: (.+)/.exec(handoffDocument)?.[1]?.trim()
-  assert.ok(path, 'the document must carry the actual file path')
-  const info = await stat(path)
-  assert.equal(info.mode & 0o777, 0o600, 'the handoff file must be owner-only')
-  assert.equal(await readFile(path, 'utf8'), handoffDocument, 'file and checkpoint body must match')
+  assert.match(handoffDocument, /# Handoff Checkpoint/)
   const replacement = replacementFor(recH, handoffId)
-  assert.ok(replacement, 'the checkpoint replacement must contain the document')
+  assert.ok(replacement, 'the checkpoint replacement must contain the summary')
   const replacementText = replacement.data.content
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('\n')
-  assert.ok(replacementText.includes('# Session Handoff'), 'replacement must embed the handoff body')
-  assert.equal(recH.count('turn/start'), turnsBefore + 1, 'exactly one continuation turn')
-  const continuationMessages = recH.events.filter(
-    (event) =>
-      event.type === 'user/message' &&
-      event.data.source?.kind === 'user' &&
-      event.data.content.some(
-        (block) => block.type === 'text' && block.text.includes('Continue the same task in this session'),
-      ),
-  )
-  assert.equal(continuationMessages.length, 1, 'exactly one ordinary continuation message')
+  assert.ok(replacementText.includes(SUMMARY_PREFIX_MARKER), 'replacement must carry SUMMARY_PREFIX')
+  assert.ok(replacementText.includes('# Handoff Checkpoint'), 'replacement must embed the summary body')
+  assert.equal(recH.count('turn/start'), turnsBefore, 'manual /compact must stop cleanly with no auto-continuation')
   assert.equal(handoffAgent.inbox.nextTurn.length, 0)
   assert.equal(handoffAgent.inbox.nextStep.length, 0)
-  check('handoff-file-permissions-readback')
-  check('handoff-self-contained-checkpoint')
-  check('handoff-single-same-session-continuation')
-
-  // Redaction must cover the visible summary, the persisted raw provider
-  // output, the replacement checkpoint and the file itself.
-  assert.equal(handoffDocument.includes(HANDOFF_SECRET), false, 'summary leaked the secret')
-  assert.equal(JSON.stringify(handoffSummary.data).includes(HANDOFF_SECRET), false, 'compaction/summary leaked the secret')
-  assert.equal(replacementText.includes(HANDOFF_SECRET), false, 'replacement checkpoint leaked the secret')
-  assert.equal((await readFile(path, 'utf8')).includes(HANDOFF_SECRET), false, 'handoff file leaked the secret')
   const handoffInspect = (await inspectHttp(ctx, handoffAgent.id)).json
   assert.equal(handoffInspect.engine.owner, 'host')
-  assert.equal(handoffInspect.handoffContinuation.status, 'scheduled')
-  assert.equal(handoffInspect.handoffContinuation.compactionId, handoffId)
-  assert.deepEqual(handoffInspect.handoffContinuation.blockers, [])
-  check('handoff-redaction-all-surfaces')
-  check('handoff-continuation-scheduled-visible')
+  assert.equal(handoffInspect.handoffContinuation, null)
+  assert.equal(handoffInspect.lastCompaction.mode, 'handoff')
+  check('pre-handoff-manual-checkpoint-no-auto-continuation')
 
   const handoffCall = llmState.compactionCalls.at(-1)
-  const handoffInstruction = handoffCall.messages.at(-1).content[0].text
-  assert.match(handoffInstruction, /Continue the file handoff/)
-  assert.match(handoffInstruction, /\[in_progress\] Prove the checkpoint transaction/)
-  check('goal-and-todo-state-in-handoff-instruction')
   assert.equal(handoffCall.reasoningEffort, 'high')
   assert.equal(handoffCall.tools, undefined)
   assert.equal(handoffCall.toolHistory, undefined)
   check('handoff-effort-applied')
   check('cache-priority-false-lean-request')
 
-  await rm(path, { force: true })
-  await access(path).then(
-    () => assert.fail('handoff file should be deleted'),
-    () => undefined,
-  )
   await ctx.sessions.flush(handoffAgent.session)
   const handoffSessionId = handoffAgent.id
   recH.dispose()
-
-  // Paused goal: manual handoff commits, but no continuation is scheduled.
-  const pausedAgent = await createHostAgent(ctx)
-  const recP = record(ctx, pausedAgent)
-  llmState.scripted = [() => 'p'.repeat(900), () => 'p'.repeat(900), () => 'p'.repeat(900)]
-  await runTurn(pausedAgent, recP, 'seed paused goal')
-  await runTurn(pausedAgent, recP, 'paused history one')
-  await runTurn(pausedAgent, recP, 'paused history two')
-  const pausedGoal = ctx.goals.create(pausedAgent, { objective: 'A goal the user paused', maxGoalRounds: 4 })
-  ctx.goals.pause(pausedAgent, { id: pausedGoal.id, revision: pausedGoal.revision })
-  const pausedTurnsBefore = recP.count('turn/start')
-  const pausedCompact = await ctx.commands.execute(pausedAgent, '/compact', [], new AbortController().signal)
-  assert.equal(pausedCompact.result.kind, 'success', JSON.stringify(pausedCompact))
-  await pausedAgent.whenIdle()
-  await new Promise((resolvePromise) => setTimeout(resolvePromise, 50))
-  assert.equal(recP.count('turn/start'), pausedTurnsBefore, 'a paused goal must not be continued')
-  assert.equal(ctx.goals.get(pausedAgent).phase, 'paused', 'the goal stays paused')
-  assert.ok(summaryFor(recP, lastCompactionStart(recP).data.compactionId), 'the checkpoint is still committed')
-  const pausedInspect = (await inspectHttp(ctx, pausedAgent.id)).json
-  assert.equal(pausedInspect.handoffContinuation.status, 'skipped')
-  assert.match(pausedInspect.handoffContinuation.blockers.join('; '), /goal is paused/)
-  check('paused-goal-blocks-continuation')
-  check('handoff-continuation-skipped-visible')
-  recP.dispose()
 
   // ── Real standard-preset session: a foreign native compaction engine ─────
   const standardPresets = await ctx.agentPresets.list()
@@ -1093,116 +1018,11 @@ try {
   commitAgent.session.append = realAppend
   recCommit.dispose()
 
-  // ── Pending user question blocks continuation (real ask tool) ─────────────
-  const questionAgent = await createHostAgent(ctx)
-  assert.ok(ctx.tools.get('ask_user_question', questionAgent), 'host composition must expose the ask tool')
-  const recQuestion = record(ctx, questionAgent)
-  llmState.scripted = [
-    () => 'q'.repeat(900),
-    () => 'q'.repeat(900),
-    () => 'q'.repeat(900),
-    {
-      tool: 'ask_user_question',
-      arguments: {
-        questions: [{ id: 'smoke-question', question: 'Which provider should be used?' }],
-        timeout: 1,
-      },
-    },
-    { text: 'Waiting for the user.' },
-  ]
-  await runTurn(questionAgent, recQuestion, 'seed question session')
-  await runTurn(questionAgent, recQuestion, 'question history one')
-  await runTurn(questionAgent, recQuestion, 'question history two')
-  await runTurn(questionAgent, recQuestion, 'ask the pending question')
-  const pendingQuestions = ctx.sessionProjections.stateOf(questionAgent.session, 'userQuestions')
-  assert.ok(pendingQuestions.questions.active.length > 0, 'the timed ask must leave a pending question')
-  const questionTurnsBefore = recQuestion.count('turn/start')
-  const questionCompact = await ctx.commands.execute(questionAgent, '/compact', [], new AbortController().signal)
-  assert.equal(questionCompact.result.kind, 'success', JSON.stringify(questionCompact))
-  await questionAgent.whenIdle()
-  await new Promise((resolvePromise) => setTimeout(resolvePromise, 50))
-  assert.equal(recQuestion.count('turn/start'), questionTurnsBefore, 'a pending question must not be continued')
-  const questionInspect = (await inspectHttp(ctx, questionAgent.id)).json
-  assert.equal(questionInspect.handoffContinuation.status, 'skipped')
-  assert.match(questionInspect.handoffContinuation.blockers.join('; '), /user question is still pending/)
-  check('pending-question-blocks-continuation')
-  recQuestion.dispose()
-
-  // ── Running job blocks continuation (real job registry) ──────────────────
-  const jobAgent = await createHostAgent(ctx)
-  const recJob = record(ctx, jobAgent)
-  llmState.scripted = [() => 'j'.repeat(900), () => 'j'.repeat(900), () => 'j'.repeat(900)]
-  await runTurn(jobAgent, recJob, 'seed job session')
-  await runTurn(jobAgent, recJob, 'job history one')
-  await runTurn(jobAgent, recJob, 'job history two')
-  let settleJob
-  const jobDone = new Promise((resolvePromise) => {
-    settleJob = resolvePromise
-  })
-  const jobId = ctx.jobs.start({
-    kind: 'smoke',
-    label: 'smoke background job',
-    owner: jobAgent.id,
-    run: () => ({
-      cancel: () => settleJob({ status: 'killed', detail: 'smoke cleanup' }),
-      done: jobDone,
-    }),
-  })
-  assert.ok(
-    ctx.jobs.list(jobAgent.id).some((job) => job.id === jobId && job.status === 'running'),
-  )
-  const jobCompact = await ctx.commands.execute(jobAgent, '/compact', [], new AbortController().signal)
-  assert.equal(jobCompact.result.kind, 'success', JSON.stringify(jobCompact))
-  await jobAgent.whenIdle()
-  const jobInspect = (await inspectHttp(ctx, jobAgent.id)).json
-  assert.equal(jobInspect.handoffContinuation.status, 'skipped')
-  assert.match(jobInspect.handoffContinuation.blockers.join('; '), /background job/)
-  check('running-job-blocks-continuation')
-  ctx.jobs.kill(jobId, jobAgent.id, 'smoke cleanup')
-  await jobDone
-  recJob.dispose()
-
-  // ── Running child agent blocks continuation (real AgentLoop) ─────────────
-  const parentAgent = await createHostAgent(ctx)
-  const recParent = record(ctx, parentAgent)
-  llmState.scripted = [() => 'r'.repeat(900), () => 'r'.repeat(900), () => 'r'.repeat(900)]
-  await runTurn(parentAgent, recParent, 'seed child-parent session')
-  await runTurn(parentAgent, recParent, 'child-parent history one')
-  await runTurn(parentAgent, recParent, 'child-parent history two')
-  const childCreated = await ctx.agents.create({
-    sessionId: randomUUID(),
-    parentAgent,
-    meta: { cwd: home, parentSession: parentAgent.id, origin: 'subagent', delegationDepth: 1 },
-    agentOptions: { provider: 'it-noop', model: 'noop' },
-    setup: async () => {},
-  })
-  const child = childCreated.agent
-  const recChild = record(ctx, child)
-  llmState.scripted = [{ hang: true }]
-  child.followup(createUserMessage({ content: textBlock('hold the child turn'), source: { kind: 'user' } }))
-  await waitUntil(
-    () => recChild.events.some((event) => event.type === 'turn/start'),
-    'child turn/start',
-  )
-  assert.equal(child.status, 'running')
-  const childCompact = await ctx.commands.execute(parentAgent, '/compact', [], new AbortController().signal)
-  assert.equal(childCompact.result.kind, 'success', JSON.stringify(childCompact))
-  await parentAgent.whenIdle()
-  const childInspect = (await inspectHttp(ctx, parentAgent.id)).json
-  assert.equal(childInspect.handoffContinuation.status, 'skipped')
-  assert.match(childInspect.handoffContinuation.blockers.join('; '), /child agent is still running/)
-  check('running-child-blocks-continuation')
-  child.cancel({ kind: 'user' })
-  await child.whenIdle()
-  recChild.dispose()
-  await childCreated.dispose()
-
-  // Re-enable auto for the next boot; saving is still reload-gated.
+  // Re-enable auto + handoff mode for the next boot; saving is still reload-gated.
   const autoRow = (await ctx.settings.describe()).find((entry) => entry.ns === 'dsh-better-compact')
-  await ctx.settings.update('dsh-better-compact', { auto: true }, autoRow.revision)
+  await ctx.settings.update('dsh-better-compact', { mode: 'handoff', auto: true }, autoRow.revision)
   check('save-auto-toggle')
   await ctx.sessions.flush(handoffAgent.session)
-  await ctx.sessions.flush(pausedAgent.session)
   await ctx.fiber.dispose()
   ctx = undefined
 
@@ -1213,8 +1033,8 @@ try {
   assert.equal(ctx.get('betterCompactConfig').snapshot().auto, true)
   assert.equal(ctx.get('betterCompactConfig').snapshot().thresholdRatio, 0.5)
 
-  // Automatic handoff compaction finishes in the original turn and schedules
-  // no extra continuation (continuation is manual-only by contract).
+  // Automatic handoff compaction finishes in the original turn, places the
+  // checkpoint after the retained tail, and schedules no extra turn.
   const autoHandoff = await createHostAgent(ctx)
   const recAH = record(ctx, autoHandoff)
   llmState.scripted = [
@@ -1227,16 +1047,21 @@ try {
   const autoTurnsBefore = recAH.count('turn/start')
   await runTurn(autoHandoff, recAH, 'auto handoff trigger')
   assert.equal(recAH.count('compaction/start'), 1)
-  assert.ok(replacementFor(recAH, lastCompactionStart(recAH).data.compactionId))
+  const autoHandoffId = lastCompactionStart(recAH).data.compactionId
+  assert.ok(replacementFor(recAH, autoHandoffId))
   assert.equal(recAH.count('turn/start'), autoTurnsBefore + 1, 'automatic compaction must not add a turn')
   assert.equal(autoHandoff.inbox.nextTurn.length, 0)
-  const autoHandoffSummary = summaryFor(recAH, lastCompactionStart(recAH).data.compactionId)
-  const autoHandoffPath = /Handoff file: (.+)/.exec(
-    autoHandoffSummary.data.summary.filter((block) => block.type === 'text').map((block) => block.text).join('\n'),
-  )?.[1]?.trim()
-  assert.ok(autoHandoffPath)
-  await rm(autoHandoffPath, { force: true })
-  check('automatic-handoff-no-extra-turn')
+  const autoHandoffDerived = autoHandoff.session
+    .deriveMessages()
+    .filter((msg) => !(msg.role === 'user' && msg.content.length === 0 && msg.source?.kind === 'compact-checkpoint'))
+  const ckptIdx = autoHandoffDerived.findIndex(
+    (msg) =>
+      msg.source?.kind === 'compact-checkpoint' &&
+      msg.source.compactionId === autoHandoffId &&
+      msg.content.length > 0,
+  )
+  assert.ok(ckptIdx > 1, 'handoff placement must place the checkpoint after retained tail messages')
+  check('automatic-handoff-post-tail-no-extra-turn')
   recAH.dispose()
 
   // Preset engine: isolated compaction service, no host double-compaction.
@@ -1288,16 +1113,19 @@ try {
   assert.equal(resumed.inbox.nextTurn.length, 0, 'replay must not re-trigger a continuation')
   const resumedMessages = resumed.session.deriveMessages()
   const replayedCheckpoint = resumedMessages.find(
-    (message) => message.source?.kind === 'compact-checkpoint' && message.source.compactionId === handoffId,
+    (message) =>
+      message.source?.kind === 'compact-checkpoint' &&
+      message.source.compactionId === handoffId &&
+      message.content.length > 0,
   )
   assert.ok(replayedCheckpoint, 'the persisted checkpoint must replay')
   const replayedText = replayedCheckpoint.content
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('\n')
-  assert.ok(replayedText.includes('# Session Handoff'), 'the embedded handoff survives file deletion')
-  assert.ok(replayedText.includes('## Progress & Status'))
-  check('replay-after-handoff-file-deleted')
+  assert.ok(replayedText.includes(SUMMARY_PREFIX_MARKER), 'the replayed checkpoint keeps SUMMARY_PREFIX')
+  assert.ok(replayedText.includes('# Handoff Checkpoint'), 'the embedded handoff body replays cleanly')
+  check('replay-handoff-checkpoint')
 
   // Native mode: inherited summarizer, no enhanced request overrides.
   const nativeAgent = await createHostAgent(ctx)

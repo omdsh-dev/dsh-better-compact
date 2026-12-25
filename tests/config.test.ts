@@ -1,14 +1,20 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  COMPACTION_GENERATORS,
+  COMPACTION_PLACEMENTS,
   Config,
   DEFAULTS,
   ENGINE_ENTRY_ID,
+  ENHANCED_CONFIG_KEYS,
+  MAX_CUSTOM_SUMMARY_PREFIX_CHARS,
   MODES,
   ROW_CONFIG_KEYS,
   ROW_CONFIG_KEY,
+  SUMMARY_IMAGE_MODES,
   deepFreeze,
   readConfig,
+  resolveModeStrategy,
   toNativeConfig,
 } from '../src/config.ts'
 
@@ -46,6 +52,9 @@ function rawDefaults() {
     summarizationProvider: DEFAULTS.summarizationProvider,
     summarizationModel: DEFAULTS.summarizationModel,
     reasoningEffort: DEFAULTS.reasoningEffort,
+    customPlacement: DEFAULTS.customPlacement,
+    customGenerator: DEFAULTS.customGenerator,
+    customSummaryPrefix: DEFAULTS.customSummaryPrefix,
     cachePriority: DEFAULTS.cachePriority,
     summaryImage: DEFAULTS.summaryImage,
     compactionRetries: DEFAULTS.compactionRetries,
@@ -54,9 +63,9 @@ function rawDefaults() {
   }
 }
 
-test('Config schema exposes every documented volatile field with native defaults', () => {
+test('Config schema exposes every documented volatile field with defaults', () => {
   const parsed = Config({})
-  assert.equal(parsed.mode.get(), 'goal')
+  assert.equal(parsed.mode.get(), 'handoff')
   assert.equal(parsed.auto.get(), true)
   assert.equal(parsed.thresholdRatio.get(), 0.8)
   assert.equal(parsed.headroomTokens.get(), 65536)
@@ -65,6 +74,10 @@ test('Config schema exposes every documented volatile field with native defaults
   assert.equal(parsed.summarizationProvider.get(), '')
   assert.equal(parsed.summarizationModel.get(), '')
   assert.equal(parsed.reasoningEffort.get(), '')
+  assert.equal(parsed.customPrompt.get(), '')
+  assert.equal(parsed.customPlacement.get(), 'handoff')
+  assert.equal(parsed.customGenerator.get(), 'oneshot')
+  assert.equal(parsed.customSummaryPrefix.get(), '')
   assert.equal(parsed.cachePriority.get(), true)
   assert.equal(parsed.summaryImage.get(), false)
   assert.equal(parsed.maxTokens.get(), undefined)
@@ -76,9 +89,9 @@ test('Config schema exposes every documented volatile field with native defaults
   }
 })
 
-test('readConfig normalizes defaults exactly per the S2 table', () => {
+test('readConfig normalizes defaults with handoff as the default mode', () => {
   assert.deepEqual(normalize(), {
-    mode: 'goal',
+    mode: 'handoff',
     auto: true,
     thresholdRatio: 0.8,
     headroomTokens: 65536,
@@ -88,6 +101,9 @@ test('readConfig normalizes defaults exactly per the S2 table', () => {
     summarizationModel: '',
     reasoningEffort: '',
     customPrompt: '',
+    customPlacement: 'handoff',
+    customGenerator: 'oneshot',
+    customSummaryPrefix: '',
     cachePriority: true,
     summaryImage: false,
     summaryImageFontSize: 12,
@@ -101,11 +117,87 @@ test('readConfig normalizes defaults exactly per the S2 table', () => {
   })
 })
 
-test('summaryImage defaults to off and keeps an explicit true', () => {
+test('legacy mode "goal" migrates gracefully to "handoff" while unknown modes still fail', () => {
+  const fromPlain = readConfig({ ...rawDefaults(), mode: 'goal' })
+  assert.equal(fromPlain.mode, 'handoff')
+
+  const parsed = parseConfig({ mode: 'goal' })
+  assert.equal(readConfig(parsed).mode, 'handoff')
+
+  assert.throws(() => readConfig({ ...rawDefaults(), mode: 'legacy' }), /mode must be one of/)
+  assert.throws(() => parseConfig({ mode: 'off' }))
+})
+
+test('resolveModeStrategy maps all 5 non-native modes orthogonally and rejects native', () => {
+  assert.deepEqual(
+    resolveModeStrategy({ mode: 'handoff', customPlacement: 'pre-handoff', customGenerator: 'agentic' }),
+    { placement: 'handoff', generator: 'oneshot' },
+  )
+  assert.deepEqual(
+    resolveModeStrategy({ mode: 'pre-handoff', customPlacement: 'handoff', customGenerator: 'agentic' }),
+    { placement: 'pre-handoff', generator: 'oneshot' },
+  )
+  assert.deepEqual(
+    resolveModeStrategy({ mode: 'agentic-handoff', customPlacement: 'pre-handoff', customGenerator: 'oneshot' }),
+    { placement: 'handoff', generator: 'agentic' },
+  )
+  assert.deepEqual(
+    resolveModeStrategy({ mode: 'agentic-pre-handoff', customPlacement: 'handoff', customGenerator: 'oneshot' }),
+    { placement: 'pre-handoff', generator: 'agentic' },
+  )
+  for (const placement of COMPACTION_PLACEMENTS) {
+    for (const generator of COMPACTION_GENERATORS) {
+      assert.deepEqual(
+        resolveModeStrategy({ mode: 'custom', customPlacement: placement, customGenerator: generator }),
+        { placement, generator },
+      )
+    }
+  }
+  assert.throws(
+    () => resolveModeStrategy({ mode: 'native', customPlacement: 'handoff', customGenerator: 'oneshot' }),
+    TypeError,
+  )
+})
+
+test('custom mode fields validate bounds and strip cleanly in toNativeConfig', () => {
+  const custom = normalize({
+    mode: 'custom',
+    customPrompt: 'Write handoff to {{handoffPath}}',
+    customPlacement: 'pre-handoff',
+    customGenerator: 'agentic',
+    customSummaryPrefix: 'Custom prefix:',
+  })
+  assert.equal(custom.customPlacement, 'pre-handoff')
+  assert.equal(custom.customGenerator, 'agentic')
+  assert.equal(custom.customSummaryPrefix, 'Custom prefix:')
+
+  assert.throws(() => normalize({ customPlacement: 'post' }), /customPlacement/)
+  assert.throws(() => normalize({ customGenerator: 'loop' }), /customGenerator/)
+  assert.throws(() => normalize({ customSummaryPrefix: 42 }), /customSummaryPrefix/)
+  assert.throws(
+    () => normalize({ customSummaryPrefix: 'x'.repeat(MAX_CUSTOM_SUMMARY_PREFIX_CHARS + 1) }),
+    /customSummaryPrefix must be at most/,
+  )
+  assert.throws(() => normalize({ mode: 'custom', customPrompt: '   ' }), /customPrompt is required/)
+
+  const native = toNativeConfig(custom)
+  for (const key of ['mode', 'customPrompt', 'customPlacement', 'customGenerator', 'customSummaryPrefix']) {
+    assert.equal(key in native, false, `${key} must be stripped from native config`)
+  }
+})
+
+test('summaryImage defaults to off, keeps explicit true, and supports all 5 enhanced modes', () => {
   assert.equal(normalize().summaryImage, false)
   assert.equal(normalize({ summaryImage: true }).summaryImage, true)
   assert.equal(normalize({ summaryImage: false }).summaryImage, false)
   assert.equal(DEFAULTS.summaryImage, false)
+  assert.deepEqual(SUMMARY_IMAGE_MODES, [
+    'handoff',
+    'pre-handoff',
+    'agentic-handoff',
+    'agentic-pre-handoff',
+    'custom',
+  ])
 })
 
 test('readConfig resolves maxTokens from headroom when omitted and keeps explicit values', () => {
@@ -125,11 +217,10 @@ test('retention is one of ratio/tokens and supports the absolute form', () => {
 })
 
 test('toNativeConfig strips enhanced-only keys and keeps native meanings', () => {
-  const native = toNativeConfig(normalize({ mode: 'handoff', reasoningEffort: 'high', cachePriority: false }))
-  assert.equal('mode' in native, false)
-  assert.equal('reasoningEffort' in native, false)
-  assert.equal('cachePriority' in native, false)
-  assert.equal('summaryImage' in native, false)
+  const native = toNativeConfig(normalize({ mode: 'agentic-handoff', reasoningEffort: 'high', cachePriority: false }))
+  for (const key of ENHANCED_CONFIG_KEYS) {
+    assert.equal(key in native, false, `${key} must be stripped`)
+  }
   for (const key of ['thresholdRatio', 'headroomTokens', 'retainRatio', 'summarizationProvider', 'maxTokens', 'auto']) {
     assert.ok(key in native, key)
   }
@@ -147,9 +238,6 @@ test('the Config schema rejects exclusive ratio boundaries before readConfig run
 })
 
 test('the Config schema is Web-client rehydratable and contains no transform node', () => {
-  // The Web settings client rehydrates the wire schema without transform
-  // callbacks; a transform node leaves the row form stuck on "Reading
-  // configuration…". Keep every node a plain schemastery type.
   const json = Config.toJSON()
   const visit = (node: unknown): boolean => {
     if (node === null || typeof node !== 'object') return false
@@ -168,9 +256,7 @@ test('unknown top-level and policy keys are rejected with actionable messages', 
     () => readConfig({ ...rawDefaults(), bogus: true }),
     /unknown configuration key "bogus"; supported keys:/,
   )
-  // The Loader's schema output preserves unknown keys; load-time validation
-  // must reject them instead of silently dropping a manual-patch typo.
-  const parsed = parseConfig({ mode: 'goal', bogus: true })
+  const parsed = parseConfig({ mode: 'handoff', bogus: true })
   assert.throws(() => readConfig(parsed), /unknown configuration key "bogus"/)
   assert.throws(
     () => readConfig({ ...rawDefaults(), modelPolicies: [{ provider: 'p', model: 'm', bogus: true }] }),
@@ -266,13 +352,11 @@ test('a policy threshold cannot fall below an inherited global ratio retention',
       }),
     /inherited retainRatio \(0.5\) must be less than the resolved thresholdRatio \(0.4\)/,
   )
-  // Absolute retention has no ratio to conflict with at load time.
   const absolute = normalize({
     retainTokens: 100,
     modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.4 }],
   })
   assert.equal(absolute.modelPolicies[0]!.thresholdRatio, 0.4)
-  // An explicit policy ratio is checked by normalizePolicy already.
   assert.throws(
     () =>
       normalize({
@@ -314,12 +398,12 @@ test('volatile references are read live and snapshots stay frozen', () => {
     }).map(([key, value]) => [key, fakeRef(value)]),
   ) as Record<string, ReturnType<typeof fakeRef>>
   const before = readConfig(refs)
-  assert.equal(before.mode, 'goal')
-  refs.mode!.set('native')
+  assert.equal(before.mode, 'handoff')
+  refs.mode!.set('agentic-pre-handoff')
   refs.thresholdRatio!.set(0.5)
   const after = readConfig(refs)
-  assert.equal(after.mode, 'native')
-  assert.equal(before.mode, 'goal')
+  assert.equal(after.mode, 'agentic-pre-handoff')
+  assert.equal(before.mode, 'handoff')
   assert.notDeepEqual(after, before)
   const frozen = deepFreeze(before)
   assert.equal(Object.isFrozen(frozen), true)
@@ -328,7 +412,14 @@ test('volatile references are read live and snapshots stay frozen', () => {
 
 test('stable row identities and keys match the published contract', () => {
   assert.equal(ENGINE_ENTRY_ID, 'dsh-better-compact-engine')
-  assert.deepEqual(MODES, ['native', 'goal', 'handoff', 'custom'])
+  assert.deepEqual(MODES, [
+    'native',
+    'handoff',
+    'pre-handoff',
+    'agentic-handoff',
+    'agentic-pre-handoff',
+    'custom',
+  ])
   assert.equal(ROW_CONFIG_KEY, 'dsh-better-compact#dsh-better-compact')
   assert.deepEqual(ROW_CONFIG_KEYS, [
     'dsh-better-compact#dsh-better-compact',
@@ -344,7 +435,12 @@ test('checkpoint image layout defaults, ranges and the line-height coupling', ()
   assert.equal(defaults.summaryImageLineHeight, 17)
   assert.equal(defaults.summaryImagePadding, 22)
   assert.equal(defaults.summaryImagePageIndex, false)
-  const custom = normalize({ summaryImageFontSize: 10, summaryImageLineHeight: 15, summaryImagePadding: 12, summaryImagePageIndex: true })
+  const custom = normalize({
+    summaryImageFontSize: 10,
+    summaryImageLineHeight: 15,
+    summaryImagePadding: 12,
+    summaryImagePageIndex: true,
+  })
   assert.equal(custom.summaryImageFontSize, 10)
   assert.equal(custom.summaryImageLineHeight, 15)
   assert.equal(custom.summaryImagePadding, 12)

@@ -1,28 +1,23 @@
 /**
- * Per-attempt temporary handoff files.
+ * Versioned handoff files under `$DSH_HOME/cache/better-compact/handoffs/<safeSessionId>/handoff_v{n}.md`.
  *
- * The file is written under the operating system temp directory, in a fresh
- * directory per attempt, with owner-only permissions, then read back and
- * compared byte-for-byte. A failure at any step throws, so the native
- * transaction never installs a checkpoint that points at an unverified file.
- *
- * The file is a convenience copy only: the same Markdown body is embedded in
- * the native checkpoint replacement by the engine. Deleting the file therefore
- * does not break replay, and there is deliberately no cleanup scheduler or
- * sidecar index here.
+ * Agentic compaction writes its handoff document directly to the prepared path
+ * (enforced by the sidechat tool guard); callers then read and verify it with
+ * {@link readVerifiedHandoffFile}. The `$DSH_HOME` resolution convention matches
+ * `src/font.ts` (`@deepseek-ai/dsh-home-paths`).
  */
 
-import { mkdtemp, readFile, stat, writeFile, chmod } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { dshCachePath } from '@deepseek-ai/dsh-home-paths'
 
-/** Directory prefix for every attempt. */
-export const HANDOFF_DIR_PREFIX = 'dsh-better-compact-'
-/** File mode: owner read/write only. */
+/** File mode: owner read/write only (POSIX). */
 export const HANDOFF_FILE_MODE = 0o600
 /** Directory mode: owner access only (POSIX). */
 export const HANDOFF_DIR_MODE = 0o700
+
+/** Pattern matching versioned handoff files inside a session directory. */
+const HANDOFF_VERSION_RE = /^handoff_v(\d+)\.md$/
 
 /** The permission proof that applies to a written handoff file. */
 export type HandoffPermissionPolicy = 'posix-0600' | 'windows-owner-temp'
@@ -31,12 +26,7 @@ export type HandoffPermissionPolicy = 'posix-0600' | 'windows-owner-temp'
  * Permission proof used for the handoff file.
  *
  * POSIX systems expose the requested `0600` mode through `stat().mode`.
- * Windows has no POSIX mode bits: Node reports a synthetic value derived from
- * the read-only attribute (`0666` or `0444`), and `chmod` only toggles that
- * attribute. The file still lives under the per-user `%TEMP%` directory, which
- * is the platform's owner-only boundary; an ACL check is not available from
- * Node's standard library without native modules, so the POSIX mode assertion
- * is skipped there rather than failing every legitimate write.
+ * Windows has no POSIX mode bits, so the POSIX mode assertion is skipped there.
  *
  * @param platform - Node `process.platform` value.
  * @returns the proof policy that applies.
@@ -46,31 +36,105 @@ export function handoffPermissionPolicy(platform: NodeJS.Platform = process.plat
 }
 
 /**
- * Sanitize a session id into a path-safe, still-recognizable component.
+ * Sanitize a session id into a path-safe, still-recognizable directory component.
+ * Never returns `""`, `"."`, or `".."`.
+ *
  * @param sessionId - raw session id.
- * @returns path-safe id.
+ * @returns path-safe directory component.
  */
 export function safeSessionComponent(sessionId?: string | null): string {
-  const text = String(sessionId ?? 'session').replace(/[^A-Za-z0-9._-]/g, '_')
-  return text.slice(0, 80).length > 0 ? text.slice(0, 80) : 'session'
+  const text = String(sessionId ?? 'session').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80)
+  if (text.length === 0 || text === '.' || text === '..') return 'session'
+  return text
 }
 
-/** Inputs shared by attempt preparation and document writing. */
-export interface PrepareHandoffFileInput {
-  /** Attempt correlation id (a UUID by default). */
-  readonly attemptId?: string
-  /** ISO timestamp used in the file name (now by default). */
-  readonly createdAt?: string
+/**
+ * Resolve the per-session handoff directory:
+ * `$DSH_HOME/cache/better-compact/handoffs/<safeSessionId>`.
+ *
+ * @param sessionId - owning session id.
+ * @param dshHome - explicit DSH home override (tests); omitted uses `DSH_HOME` / `~/.dsh`.
+ * @returns absolute directory path.
+ */
+export function handoffSessionDirectory(sessionId?: string | null, dshHome?: string): string {
+  const safeSession = safeSessionComponent(sessionId)
+  return dshHome === undefined
+    ? dshCachePath('better-compact', 'handoffs', safeSession)
+    : dshCachePath({ dshHome }, 'better-compact', 'handoffs', safeSession)
+}
+
+/** Inputs for {@link prepareVersionedHandoffFile}. */
+export interface PrepareVersionedHandoffFileInput {
   /** Owning session identity. */
-  readonly sessionId?: string
+  readonly sessionId?: string | null
+  /** Explicit DSH home override (tests); omitted uses `DSH_HOME` / `~/.dsh`. */
+  readonly dshHome?: string
 }
 
-/** The attempt directory and the exact target path inside it. */
-export interface PreparedHandoffFile {
+/** Prepared per-session handoff target (`handoff_v{n}.md`). */
+export interface PreparedVersionedHandoffFile {
   readonly directory: string
   readonly path: string
-  readonly attemptId: string
-  readonly createdAt: string
+  readonly version: number
+}
+
+/**
+ * Ensure `$DSH_HOME/cache/better-compact/handoffs/<safeSessionId>` exists and
+ * allocate the next monotonically increasing `handoff_v{n}.md` path (starting at 1).
+ *
+ * @param input - session id and optional `dshHome` override.
+ * @returns target directory, exact file path, and allocated version number.
+ */
+export async function prepareVersionedHandoffFile(
+  input: PrepareVersionedHandoffFileInput = {},
+): Promise<PreparedVersionedHandoffFile> {
+  const directory = handoffSessionDirectory(input.sessionId, input.dshHome)
+  await mkdir(directory, { recursive: true, mode: HANDOFF_DIR_MODE })
+  const entries = await readdir(directory)
+  let maxVersion = 0
+  for (const name of entries) {
+    const match = HANDOFF_VERSION_RE.exec(name)
+    if (match === null) continue
+    const parsed = Number.parseInt(match[1]!, 10)
+    if (Number.isSafeInteger(parsed) && parsed > maxVersion) {
+      maxVersion = parsed
+    }
+  }
+  const version = maxVersion + 1
+  return {
+    directory,
+    path: join(directory, `handoff_v${version}.md`),
+    version,
+  }
+}
+
+/** Verified contents read back from a handoff file on disk. */
+export interface VerifiedHandoffFileContent {
+  readonly body: string
+  readonly bytes: number
+}
+
+/**
+ * Read a handoff file and verify it exists as a regular file with non-empty
+ * UTF-8 content. Returns `null` if the file is missing, unreadable, not a
+ * regular file, or empty / whitespace-only.
+ *
+ * @param path - absolute path of the handoff file.
+ * @returns exact UTF-8 body and byte length, or `null`.
+ */
+export async function readVerifiedHandoffFile(path: string): Promise<VerifiedHandoffFileContent | null> {
+  try {
+    const info = await stat(path)
+    if (!info.isFile()) return null
+    const body = await readFile(path, 'utf8')
+    if (body.trim().length === 0) return null
+    return {
+      body,
+      bytes: Buffer.byteLength(body, 'utf8'),
+    }
+  } catch {
+    return null
+  }
 }
 
 /** The read-only stat facts a permission check needs. */
@@ -86,10 +150,10 @@ export interface HandoffStatFacts {
 export type HandoffStatFile = typeof stat | ((path: string) => Promise<HandoffStatFacts>)
 
 /** Inputs for {@link writeHandoffFile}. */
-export interface WriteHandoffFileInput extends PrepareHandoffFileInput {
-  /** Complete Markdown document. */
+export interface WriteHandoffFileInput extends PrepareVersionedHandoffFileInput {
+  /** Complete Markdown document (written verbatim without secret redaction). */
   readonly body?: string
-  /** Body factory receiving the real path (wins over `body`). */
+  /** Body factory receiving the real target path (wins over `body`). */
   readonly makeBody?: (path: string) => string
   /** Platform override for tests (defaults to `process.platform`). */
   readonly platform?: NodeJS.Platform
@@ -97,38 +161,24 @@ export interface WriteHandoffFileInput extends PrepareHandoffFileInput {
   readonly statFile?: HandoffStatFile
 }
 
-/** Verified facts about the written handoff file. */
-export interface VerifiedHandoffFile extends PreparedHandoffFile {
+/** Verified facts about a written handoff file. */
+export interface VerifiedHandoffFile extends PreparedVersionedHandoffFile {
   readonly bytes: number
   readonly body: string
   readonly permissionPolicy: HandoffPermissionPolicy
 }
 
 /**
- * Create the attempt directory and the exact target path. Exposed so the
- * engine can embed the real path in the document before the write; callers
- * that already have a body can pass it straight to {@link writeHandoffFile}.
- */
-export async function prepareHandoffFile(input: PrepareHandoffFileInput = {}): Promise<PreparedHandoffFile> {
-  const attemptId = input.attemptId ?? randomUUID()
-  const createdAt = input.createdAt ?? new Date().toISOString()
-  const directory = await mkdtemp(join(tmpdir(), HANDOFF_DIR_PREFIX))
-  await chmod(directory, HANDOFF_DIR_MODE)
-  const stamp = createdAt.replace(/[:.]/g, '-')
-  const path = join(directory, `${safeSessionComponent(input.sessionId)}-${stamp}-${attemptId}.md`)
-  return { directory, path, attemptId, createdAt }
-}
-
-/**
- * Write one handoff Markdown document, verify permissions and content by
- * reading it back, and return the exact path that can be shown to the user.
+ * Write one versioned handoff Markdown document directly to
+ * `$DSH_HOME/cache/better-compact/handoffs/<safeSessionId>/handoff_v{n}.md`,
+ * verify permissions and read-back content, and return verified facts.
  *
  * @param input - write inputs.
  * @returns verified file facts.
  * @throws {Error} when the directory, write, permission, or read-back check fails.
  */
 export async function writeHandoffFile(input: WriteHandoffFileInput): Promise<VerifiedHandoffFile> {
-  const prepared = await prepareHandoffFile(input)
+  const prepared = await prepareVersionedHandoffFile(input)
   const platform = input.platform ?? process.platform
   const permissionPolicy = handoffPermissionPolicy(platform)
   const statFile = input.statFile ?? stat
@@ -157,8 +207,6 @@ export async function writeHandoffFile(input: WriteHandoffFileInput): Promise<Ve
       permissionPolicy,
     }
   } catch (error) {
-    // The attempt directory is left for debugging; no global cleanup scheduler
-    // is introduced, and the session checkpoint is not installed by the caller.
     throw new Error(
       `handoff: could not write and verify ${prepared.path}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },

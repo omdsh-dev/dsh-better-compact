@@ -1,55 +1,47 @@
 /**
- * Structured prompt construction for the goal and handoff enhanced modes.
+ * Host-side prompt helpers, minimal output validation, and inspect mode detection.
  *
- * The fixed directive lives in `./shared/prompts.ts` so the browser custom
- * editor uses the exact same template with no drift. The instruction is
- * appended as the final user message after the replayed conversation prefix, so
- * the native warm prefix stays intact and authoritative live state (goal,
- * Timeline, todos, pending questions, jobs, child agents) sits at the end.
+ * The fixed directives, handoff framing prefix, and agentic nudges live in
+ * `./shared/prompts.ts` so the browser custom editor uses the exact same
+ * templates with no drift.
  *
- * Structure checks are deliberately shallow: required sections and non-empty
- * text catch truncation, filtering, and degenerate output, but they are not a
- * proof that no fact was lost.
+ * Built-in handoff/pre-handoff/agentic modes do NOT inject authoritative state
+ * blocks automatically and do NOT enforce multi-heading structure or regex
+ * secret redaction; output validation only rejects empty summaries. Custom mode
+ * may still opt into state variables via `{{...}}` placeholders.
  */
 
-import { deepFreeze } from './config.ts'
-import {
-  CHECKPOINT_SECTIONS,
-  GOAL_SECTIONS,
-  HANDOFF_SECTIONS,
-  HANDOFF_TITLE,
-  goalInstruction,
-  handoffInstruction,
-} from './shared/prompts.ts'
+import { MODES } from './shared/contract.ts'
 import type {
   AuthoritativeState,
   CompactionMode,
-  EnhancedMode,
-  PendingQuestion,
   PromptVariableValues,
-  RunningChildSnapshot,
-  RunningJobSnapshot,
-  StateBlock,
   TimelineAnnotationSnapshot,
   TimelineSnapshot,
   TimelineTaskSnapshot,
-  TodoSnapshot,
 } from './shared/contract.ts'
+import { SUMMARY_OPEN_TAG, SUMMARY_PREFIX } from './shared/prompts.ts'
 
 export {
-  CHECKPOINT_SECTIONS,
-  GOAL_SECTIONS,
-  HANDOFF_SECTIONS,
-  HANDOFF_TITLE,
-  goalInstruction,
+  SUMMARY_CLOSE_TAG,
+  SUMMARY_OPEN_TAG,
+  SUMMARY_PREFIX,
+  agenticHandoffInstruction,
+  agenticNudgeFinal,
+  agenticNudgeFirst,
+  frameHandoffSummary,
   handoffInstruction,
 } from './shared/prompts.ts'
-export type { CheckpointSection, GoalSection, HandoffSection } from './shared/prompts.ts'
+export type { SummaryTextBlock } from './shared/prompts.ts'
 export { PROMPT_VARIABLES } from './shared/contract.ts'
 
+/** Native DSH checkpoint preamble recognized by {@link detectSummaryMode}. */
+const NATIVE_CHECKPOINT_PREAMBLE_MARKER =
+  'This is an automatically generated checkpoint condensing an earlier span of the conversation'
+
 /**
- * Authoritative state as the renderers accept it: the collected projection
- * when available, a partial one, or nothing at all.
+ * Authoritative state as the variable builder accepts it: the collected
+ * projection when available, a partial one, or nothing at all.
  */
 export type StateInput = Partial<AuthoritativeState> | null | undefined
 
@@ -119,7 +111,7 @@ function formatTimelineTasks(tasks: readonly TimelineTaskSnapshot[]): string[] {
   return lines
 }
 
-/** Render the complete authoritative Timeline projection as plain Markdown lines. */
+/** Render the authoritative Timeline projection as plain Markdown lines for `{{timeline}}`. */
 function renderTimelineLines(timeline: TimelineSnapshot): string[] {
   const lines: string[] = []
   if (timeline.error !== null) {
@@ -166,93 +158,6 @@ function renderTimelineLines(timeline: TimelineSnapshot): string[] {
   return lines
 }
 
-/**
- * Render the full authoritative state block injected at the end of the
- * instruction. Always includes all collected state without artificial drops so
- * compaction quality is never degraded by arbitrary list caps.
- *
- * @param state - collected live authoritative state.
- * @param mode - which document is being produced.
- * @returns state block.
- */
-export function renderStateBlock(state: StateInput, mode: EnhancedMode): StateBlock {
-  const lines: string[] = []
-  const goal = state?.goal ?? null
-  const timeline = state?.timeline ?? null
-  const todos: readonly TodoSnapshot[] = Array.isArray(state?.todos) ? state.todos : []
-  const questions: readonly PendingQuestion[] = Array.isArray(state?.questions) ? state.questions : []
-  const jobs: readonly RunningJobSnapshot[] = Array.isArray(state?.jobs) ? state.jobs : []
-  const children: readonly RunningChildSnapshot[] = Array.isArray(state?.children) ? state.children : []
-
-  if (state?.goalError !== undefined) {
-    lines.push(`- Goal state unavailable: ${clip(state.goalError, 2000)}`)
-  } else if (goal === null) {
-    lines.push('- No authoritative goal is set in this session. Do not infer a goal from prior checkpoint text.')
-  } else {
-    const rounds =
-      Number.isSafeInteger(goal.roundsStarted) && Number.isSafeInteger(goal.maxGoalRounds)
-        ? `, rounds ${goal.roundsStarted}/${goal.maxGoalRounds}`
-        : ''
-    lines.push(`- Goal (phase ${goal.phase}${rounds}): ${clip(goal.objective, 4000)}`)
-    if (goal.blockedReason !== undefined) {
-      lines.push(`- Goal blocked reason: ${clip(goal.blockedReason.message, 2000)}`)
-    }
-    if (goal.phase === 'paused' || goal.phase === 'blocked') {
-      lines.push('- The goal is paused or blocked. Do not resume it, re-arm it, or claim completion; record the next action for the user or a later explicit resume.')
-    }
-  }
-
-  if (timeline !== null) {
-    const timelineLines = renderTimelineLines(timeline)
-    if (timelineLines.length > 0) {
-      lines.push('', 'Timeline (authoritative `timeline` projection at compaction time):', ...timelineLines)
-    }
-  }
-
-  if (todos.length > 0) {
-    lines.push('', 'Todos (authoritative `todo` projection at compaction time):')
-    for (const todo of todos) {
-      lines.push(`- [${todo.status}] ${clip(todo.content, 2000)}`)
-    }
-  }
-
-  if (questions.length > 0) {
-    lines.push('', 'Pending user questions (still awaiting the user — do not answer on their behalf):')
-    for (const question of questions) {
-      const items = Array.isArray(question.questions) ? question.questions : []
-      const text = items.map((item) => clip(item.question, 2000)).filter(Boolean).join(' | ')
-      lines.push(`- callId ${question.callId} (${question.state}): ${text.length > 0 ? text : '(no question text)'}`)
-    }
-  }
-
-  if (jobs.length > 0) {
-    lines.push('', 'Running background jobs (owned by this session):')
-    for (const job of jobs) {
-      lines.push(`- ${job.id} (${job.kind}, ${job.status}): ${clip(job.label, 2000)}`)
-    }
-  }
-
-  if (children.length > 0) {
-    lines.push('', 'Running child agents (the parent still has to collect their results):')
-    for (const child of children) {
-      lines.push(
-        `- ${child.id}${child.depth === undefined ? '' : ` (depth ${child.depth})`}: ${clip(child.label ?? 'running', 2000)}`,
-      )
-    }
-  }
-
-  if (mode === 'handoff') {
-    lines.push(
-      '',
-      'Handoff note: the temporary file is a convenience copy. The checkpoint itself is self-contained; never instruct the next agent to rely on the file path alone.',
-    )
-  }
-
-  return deepFreeze<StateBlock>({
-    text: lines.join('\n'),
-  })
-}
-
 /** Format a ratio as a stable percentage string. */
 function percentText(ratio: number): string {
   return `${Math.round(ratio * 1000) / 10}%`
@@ -290,14 +195,16 @@ export interface CustomPromptContext {
   readonly policy?: PromptPolicyView | null
   /** Current session id. */
   readonly sessionId?: string
+  /** Target handoff file path for agentic custom runs (`{{handoffPath}}`). */
+  readonly handoffPath?: string
   /** Clock seam for tests. */
   readonly now?: Date
 }
 
 /**
  * Build the value map for the custom-mode variables. This is the single place
- * where authoritative state becomes custom-prompt text; the custom instruction
- * itself receives no automatic state block.
+ * where authoritative state becomes custom-prompt text; built-in modes never
+ * inject authoritative state automatically.
  *
  * @param state - collected authoritative state.
  * @param context - effective route facts.
@@ -358,6 +265,7 @@ export function customPromptVariables(state: StateInput, context: CustomPromptCo
           : typeof policy.retainRatio === 'number' && Number.isFinite(policy.retainRatio)
             ? percentText(policy.retainRatio)
             : '(unknown retention)',
+    handoffPath: context.handoffPath ?? '',
   }
 }
 
@@ -378,8 +286,8 @@ export function expandCustomPrompt(template: unknown, variables: Readonly<Record
 }
 
 /**
- * Build the custom-mode instruction. Unlike goal/handoff, this is exactly the
- * expanded prompt: no built-in structure, state block, or safety rules.
+ * Build the custom-mode instruction: the expanded prompt as-is, with no
+ * built-in structure, state block, or redaction rules.
  * @param template - user-authored instruction.
  * @param variables - variable values.
  * @returns final instruction text.
@@ -397,189 +305,78 @@ export function buildCustomInstruction(template: string, variables: Readonly<Rec
 }
 
 /**
- * Assemble the final instruction used as the last user message.
- * @param mode - enhanced mode.
- * @param stateBlock - full authoritative state block.
- * @returns instruction text.
- */
-export function buildInstruction(mode: EnhancedMode, stateBlock: StateBlock): string {
-  const directive = mode === 'handoff' ? handoffInstruction() : goalInstruction()
-  return [
-    directive,
-    '',
-    '## Authoritative state at compaction time',
-    '',
-    stateBlock.text,
-  ].join('\n')
-}
-
-/**
- * Verify the model produced the required unified 5-section structure. This is a
- * fail-closed shape check, not a completeness proof.
+ * Verify the model produced non-empty checkpoint text.
  *
  * @param text - combined summary text.
- * @param mode - compaction mode.
- * @throws {CodedError} with `code = 'BETTER_COMPACT_STRUCTURE'` when required text is missing.
+ * @throws {CodedError} with `code = 'BETTER_COMPACT_STRUCTURE'` when text is empty.
  */
-export function assertSummaryStructure(text: unknown, mode: CompactionMode): void {
+export function assertSummaryNonEmpty(text: unknown): void {
   if (typeof text !== 'string' || text.trim().length === 0) {
     throw codedError('summary output is empty', 'BETTER_COMPACT_STRUCTURE')
   }
-  // Custom mode deliberately accepts any non-empty text; the user owns the
-  // instruction and there is no built-in section contract to enforce.
-  if (mode === 'custom') return
-  const missing = CHECKPOINT_SECTIONS.filter((heading) => !text.includes(heading))
-  if (missing.length > 0) {
-    throw codedError(
-      `summary output is missing required sections: ${missing.join(', ')}; the attempt was rejected instead of installing a degenerate checkpoint`,
-      'BETTER_COMPACT_STRUCTURE',
-    )
-  }
-  if (mode === 'handoff' && !/^\s*#\s+Session Handoff\b/m.test(text)) {
-    throw codedError('handoff output must start with the "# Session Handoff" title', 'BETTER_COMPACT_STRUCTURE')
-  }
 }
 
 /**
- * Identify which known backend wrote a persisted checkpoint from its structure
- * alone (DSH 0.3 unified 5-section format). Unknown records return `null`.
- * @param text - checkpoint summary text.
- * @returns provable mode.
+ * Thin compatibility alias for {@link assertSummaryNonEmpty}: checks only that
+ * the summary text is non-empty (no heading or format enforcement).
  */
-export function detectSummaryMode(text: unknown): CompactionMode | null {
-  if (typeof text !== 'string') return null
-  const hasCoreSections =
-    text.includes('## Goal & Requests') && text.includes('## Progress & Status')
-  if (text.includes(HANDOFF_TITLE) && hasCoreSections) return 'handoff'
-  if (hasCoreSections) return 'goal'
-  if (text.includes('## Primary Request and Intent') && text.includes('## Critical Context')) return 'native'
+export function assertSummaryStructure(text: unknown, _mode?: CompactionMode): void {
+  assertSummaryNonEmpty(text)
+}
+
+/** Optional metadata hints for {@link detectSummaryMode}. */
+export interface DetectSummaryModeMetadata {
+  /** Explicit mode recorded by the engine or live tracker, if known. */
+  readonly mode?: CompactionMode | null
+  /** Framed checkpoint message text (e.g. from the `compact-checkpoint` user message). */
+  readonly checkpointText?: string | null
+  /** Configured custom summary prefix override, if any. */
+  readonly customSummaryPrefix?: string | null
+}
+
+/**
+ * Identify which compaction mode produced a persisted checkpoint from optional
+ * metadata and/or checkpoint framing text (`SUMMARY_PREFIX`, `<compacted-summary>`,
+ * or native preamble/headings). Unknown records return `null`.
+ *
+ * @param text - summary or checkpoint text.
+ * @param metadata - optional explicit mode or framed checkpoint text.
+ * @returns detected compaction mode, or `null` when unknown.
+ */
+export function detectSummaryMode(
+  text: unknown,
+  metadata?: DetectSummaryModeMetadata | null,
+): CompactionMode | null {
+  if (metadata?.mode !== undefined && metadata.mode !== null) {
+    if ((MODES as readonly unknown[]).includes(metadata.mode)) {
+      return metadata.mode
+    }
+  }
+  const candidates: string[] = []
+  if (typeof metadata?.checkpointText === 'string' && metadata.checkpointText.length > 0) {
+    candidates.push(metadata.checkpointText)
+  }
+  if (typeof text === 'string' && text.length > 0) {
+    candidates.push(text)
+  }
+  if (candidates.length === 0) return null
+
+  const combined = candidates.join('\n')
+  if (
+    combined.includes(NATIVE_CHECKPOINT_PREAMBLE_MARKER) ||
+    (combined.includes('## Primary Request and Intent') && combined.includes('## Critical Context'))
+  ) {
+    return 'native'
+  }
+  if (combined.includes(SUMMARY_PREFIX)) {
+    return 'handoff'
+  }
+  const customPrefix = typeof metadata?.customSummaryPrefix === 'string' ? metadata.customSummaryPrefix.trim() : ''
+  if (customPrefix.length > 0 && combined.includes(customPrefix)) {
+    return 'custom'
+  }
+  if (combined.includes(SUMMARY_OPEN_TAG)) {
+    return 'handoff'
+  }
   return null
-}
-
-/** One secret pattern and its redaction replacement. */
-type SecretPattern = readonly [RegExp, string]
-
-/** Secret/credential patterns redacted conservatively before a handoff file is written. */
-const SECRET_PATTERNS: readonly SecretPattern[] = Object.freeze([
-  // Private-key blocks (PEM).
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]'],
-  // OpenAI/Anthropic-style keys and generic sk- tokens.
-  [/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED API KEY]'],
-  [/\bsk-ant-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED API KEY]'],
-  // GitHub tokens.
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, '[REDACTED GITHUB TOKEN]'],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED GITHUB TOKEN]'],
-  // AWS access key ids and common secret forms.
-  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED AWS KEY]'],
-  [/\baws_secret_access_key\s*[=:]\s*[A-Za-z0-9/+=]{32,}\b/gi, 'aws_secret_access_key=[REDACTED]'],
-  // Slack and Google API keys.
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED SLACK TOKEN]'],
-  [/\bAIza[0-9A-Za-z_-]{30,}\b/g, '[REDACTED GOOGLE KEY]'],
-  // Authorization headers.
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/g, 'Bearer [REDACTED]'],
-  // Assignment-style credentials in commands/config snippets.
-  [
-    /\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)\b(\s*[=:]\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"',;]{6,})/gi,
-    '$1$2[REDACTED]',
-  ],
-])
-
-/**
- * Conservatively redact recognizable secrets. Documented as pattern-based, not
- * perfect detection: it cannot recognize every credential format.
- * @param text - raw text.
- * @returns redacted text.
- */
-export function redactSecrets(text: unknown): string {
-  if (typeof text !== 'string') return ''
-  let output = text
-  for (const [pattern, replacement] of SECRET_PATTERNS) output = output.replace(pattern, replacement)
-  return output
-}
-
-/** The text-bearing fields of one provider output block. */
-export interface ContentBlockView {
-  readonly type?: string
-  readonly text?: string
-  readonly arguments?: string
-}
-
-/**
- * Redact every text-bearing content block. Used for the handoff summary body
- * and for the raw provider output persisted on `compaction/summary`, so a
- * secret cannot survive in the trajectory view after the visible summary was
- * redacted.
- *
- * @param blocks - provider output blocks.
- * @returns blocks with text/reasoning/tool-call payloads redacted.
- */
-export function redactContentBlocks<T>(blocks: readonly T[]): T[] {
-  return blocks.map((block) => {
-    const view = block as ContentBlockView
-    if (view.type === 'text' || view.type === 'reasoning') {
-      return { ...block, text: redactSecrets(view.text) } as T
-    }
-    if (view.type === 'tool-call') {
-      return { ...block, arguments: redactSecrets(view.arguments ?? '') } as T
-    }
-    return block
-  })
-}
-
-/** Inputs for {@link composeHandoffDocument}. */
-export interface HandoffDocumentInput {
-  /** Redacted model output. */
-  readonly body: string
-  /** Actual verified file path. */
-  readonly path: string
-  /** ISO timestamp. */
-  readonly createdAt: string
-  /** Session identity shown for correlation. */
-  readonly sessionId: string
-}
-
-/**
- * Compose the final handoff document: our own deterministic header (with the
- * actual path and a self-containedness note), followed by the model's body
- * without a duplicate title.
- *
- * @param input - document inputs.
- * @returns complete Markdown document.
- */
-export function composeHandoffDocument(input: HandoffDocumentInput): string {
-  const body = input.body.replace(/^\s*#\s+Session Handoff\s*\n?/m, '').trimStart()
-  return [
-    HANDOFF_TITLE,
-    '',
-    `> Handoff file: ${input.path}`,
-    `> Session: ${input.sessionId}`,
-    `> Created: ${input.createdAt}`,
-    '> This temporary file is a convenience copy. The complete document below is also stored in the session checkpoint, so replay does not depend on the file surviving.',
-    '',
-    body,
-    '',
-  ].join('\n')
-}
-
-/** The committed compaction result facts the continuation message states. */
-export interface ContinuationResultView {
-  /** Inclusively shadowed history positions. */
-  readonly shadowedSeqs: readonly number[]
-}
-
-/**
- * Build the one ordinary same-session continuation message.
- * @param result - committed compaction result.
- * @param path - verified handoff path, when written.
- * @returns continuation text.
- */
-export function continuationText(result: ContinuationResultView, path: string | null): string {
-  return [
-    `A file-handoff checkpoint just replaced earlier history in this session (${result.shadowedSeqs.length} history items condensed).`,
-    ...(path === null
-      ? []
-      : [`The temporary handoff document is at ${path}; its full text is already embedded in the checkpoint above.`]),
-    'Continue the same task in this session from that checkpoint. Do not ask the user to re-provide context the checkpoint already contains. Re-check current state against the repository and tools before trusting remembered details, then take the next action.',
-    'Do not create or switch sessions.',
-  ].join('\n')
 }

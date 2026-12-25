@@ -5,9 +5,6 @@
  * wire shapes, and enum vocabulary. It must stay free of `node:` imports and of
  * host-only packages: the tsdown client bundle inlines it, so a Node builtin
  * here would break the browser bundle.
- *
- * Keep the runtime values byte-identical to the pre-TypeScript sources; the
- * types are new, the behaviour is not.
  */
 
 /** npm package name and bundle row name. */
@@ -32,15 +29,74 @@ export const ROW_CONFIG_KEYS: readonly string[] = Object.freeze([
   APOLLO_LEGACY_ROW_CONFIG_KEY,
 ])
 
-/** Supported compaction modes. */
-export const MODES = Object.freeze(['native', 'goal', 'handoff', 'custom'] as const)
+/** Supported compaction modes, in UI presentation order. */
+export const MODES = Object.freeze([
+  'native',
+  'handoff',
+  'pre-handoff',
+  'agentic-handoff',
+  'agentic-pre-handoff',
+  'custom',
+] as const)
 /** One compaction strategy. */
 export type CompactionMode = (typeof MODES)[number]
-/** The two enhanced modes that render an authoritative state block. */
+/** Built-in enhanced modes (excluding `native` and `custom`). */
 export type EnhancedMode = Exclude<CompactionMode, 'native' | 'custom'>
+/** Every non-native mode handled by Better Compact's orthogonal strategy. */
+export type NonNativeMode = Exclude<CompactionMode, 'native'>
+
+/**
+ * Orthogonal checkpoint placement / input scope:
+ * - `'handoff'`: full-history input -> `[recent..., SUMMARY_PREFIX + summary]`
+ * - `'pre-handoff'`: pre-recent input -> `[SUMMARY_PREFIX + summary, recent...]`
+ */
+export const COMPACTION_PLACEMENTS = Object.freeze(['handoff', 'pre-handoff'] as const)
+export type CompactionPlacement = (typeof COMPACTION_PLACEMENTS)[number]
+
+/**
+ * Orthogonal summary generator:
+ * - `'oneshot'`: single auxiliary LLM stream call
+ * - `'agentic'`: sidechat fork agent writing `handoff_v{n}.md`
+ */
+export const COMPACTION_GENERATORS = Object.freeze(['oneshot', 'agentic'] as const)
+export type CompactionGenerator = (typeof COMPACTION_GENERATORS)[number]
+
+/** Resolved orthogonal execution strategy for any non-native compaction mode. */
+export interface CompactionStrategy {
+  readonly placement: CompactionPlacement
+  readonly generator: CompactionGenerator
+}
+
+/**
+ * Resolve any non-native compaction mode into its orthogonal `{ placement, generator }` pair.
+ *
+ * @param config - mode plus custom placement/generator overrides.
+ * @returns resolved strategy.
+ * @throws {TypeError} if called with `'native'`.
+ */
+export function resolveModeStrategy(
+  config: Pick<ConfigSnapshot, 'mode' | 'customPlacement' | 'customGenerator'>,
+): CompactionStrategy {
+  switch (config.mode) {
+    case 'handoff':
+      return { placement: 'handoff', generator: 'oneshot' }
+    case 'pre-handoff':
+      return { placement: 'pre-handoff', generator: 'oneshot' }
+    case 'agentic-handoff':
+      return { placement: 'handoff', generator: 'agentic' }
+    case 'agentic-pre-handoff':
+      return { placement: 'pre-handoff', generator: 'agentic' }
+    case 'custom':
+      return { placement: config.customPlacement, generator: config.customGenerator }
+    case 'native':
+      throw new TypeError('resolveModeStrategy cannot be called for native mode')
+  }
+}
 
 /** Maximum characters accepted for a custom-mode instruction. */
 export const MAX_CUSTOM_PROMPT_CHARS = 8000
+/** Maximum characters accepted for a custom-mode summary prefix override. */
+export const MAX_CUSTOM_SUMMARY_PREFIX_CHARS = 4000
 
 /** Exact inspect route pathname. */
 export const INSPECT_PATH = '/better-compact/api/inspect'
@@ -72,6 +128,7 @@ export const PROMPT_VARIABLES = Object.freeze([
   Object.freeze({ token: 'model', label: '摘要模型', hint: 'provider/model' }),
   Object.freeze({ token: 'trigger', label: '触发比例', hint: '有效触发百分比' }),
   Object.freeze({ token: 'retain', label: '保留预算', hint: '固定 tokens 或百分比' }),
+  Object.freeze({ token: 'handoffPath', label: '交接文件路径', hint: 'Agentic 模式下待写入的 handoff_v{n}.md 目标路径' }),
 ] as const)
 /** One custom-prompt placeholder. */
 export type PromptVariable = (typeof PROMPT_VARIABLES)[number]
@@ -80,8 +137,14 @@ export type PromptToken = PromptVariable['token']
 /** Value map the runtime expander substitutes. */
 export type PromptVariableValues = Record<PromptToken, string>
 
-/** Modes whose checkpoint may carry the rendered summary image. */
-export const SUMMARY_IMAGE_MODES: readonly CompactionMode[] = Object.freeze(['goal', 'custom'] as const)
+/** Modes whose checkpoint may carry the rendered summary image (all 5 enhanced modes). */
+export const SUMMARY_IMAGE_MODES: readonly CompactionMode[] = Object.freeze([
+  'handoff',
+  'pre-handoff',
+  'agentic-handoff',
+  'agentic-pre-handoff',
+  'custom',
+] as const)
 
 /** One-line framing attached next to the rendered summary image blocks. */
 export const SUMMARY_IMAGE_CAPTION =
@@ -168,6 +231,9 @@ export interface ConfigSnapshot {
   readonly summarizationModel: string
   readonly reasoningEffort: string
   readonly customPrompt: string
+  readonly customPlacement: CompactionPlacement
+  readonly customGenerator: CompactionGenerator
+  readonly customSummaryPrefix: string
   readonly cachePriority: boolean
   /** Render the checkpoint summary as image attachment(s) instead of text blocks. */
   readonly summaryImage: boolean
@@ -281,7 +347,7 @@ export interface TimelineSnapshot {
   readonly error: string | null
 }
 
-/** Authoritative live state injected into an enhanced summary. */
+/** Authoritative live state projection available to custom prompt variables. */
 export interface AuthoritativeState {
   readonly goal: GoalSnapshot | null
   readonly goalError?: string
@@ -292,7 +358,7 @@ export interface AuthoritativeState {
   readonly children: readonly RunningChildSnapshot[]
 }
 
-/** Renderable authoritative-state block. */
+/** Renderable authoritative-state block (kept for backwards compatibility). */
 export interface StateBlock {
   readonly text: string
 }
@@ -347,7 +413,7 @@ export interface InspectLastCompaction {
   readonly error: string | null
 }
 
-/** This process's latest handoff-continuation decision. */
+/** This process's latest handoff-continuation decision (deprecated; always null in v0.6+). */
 export interface InspectHandoffContinuation {
   readonly compactionId: string
   readonly status: 'scheduled' | 'skipped'

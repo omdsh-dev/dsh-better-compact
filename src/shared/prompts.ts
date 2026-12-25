@@ -1,96 +1,122 @@
 /**
- * Built-in checkpoint section contract and fixed instructions shared by the
- * host compaction engine and the browser custom-prompt editor.
+ * Shared compaction instructions, handoff framing prefix, and agentic nudges
+ * used by both the host compaction engine and the browser custom-prompt editor.
  *
- * Kept free of `node:*` imports so the browser bundle can inline it directly
- * without duplicating the goal instruction string.
+ * Kept free of `node:` imports and host-only packages so the browser bundle can
+ * inline it directly with no drift.
  */
 
-/** Unified H2 sections shared by both goal and handoff checkpoints. */
-export const CHECKPOINT_SECTIONS = Object.freeze([
-  '## Goal & Requests',
-  '## Constraints & Decisions',
-  '## Progress & Status',
-  '## Files & Codebase Context',
-  '## Next Actions',
-] as const)
+/**
+ * Default framing prefix placed before `<compacted-summary>` in handoff checkpoints.
+ * Adapted from `openai/codex` (Apache-2.0; see `third-party/NOTICE`).
+ */
+export const SUMMARY_PREFIX =
+  'Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:'
 
-/** One required checkpoint heading. */
-export type CheckpointSection = (typeof CHECKPOINT_SECTIONS)[number]
+/** Opening delimiter wrapping every handoff checkpoint summary. */
+export const SUMMARY_OPEN_TAG = '<compacted-summary>'
 
-/** Alias kept for callers importing the goal checkpoint headings. */
-export const GOAL_SECTIONS = CHECKPOINT_SECTIONS
-/** One required goal-checkpoint heading. */
-export type GoalSection = CheckpointSection
+/** Closing delimiter wrapping every handoff checkpoint summary. */
+export const SUMMARY_CLOSE_TAG = '</compacted-summary>'
 
-/** Alias kept for callers importing the handoff checkpoint headings. */
-export const HANDOFF_SECTIONS = CHECKPOINT_SECTIONS
-/** One required handoff-document heading. */
-export type HandoffSection = CheckpointSection
+/** Minimal text content block shape compatible with `@deepseek-ai/dsh-llm` `ContentBlock`. */
+export interface SummaryTextBlock {
+  type: 'text'
+  text: string
+}
 
-/** Marker that identifies a handoff document in a native checkpoint. */
-export const HANDOFF_TITLE = '# Session Handoff'
-
-/** Section skeleton with one-line boundary hints so every fact has a single home. */
-const SECTION_TEMPLATE: readonly (readonly [CheckpointSection, string])[] = Object.freeze([
-  [
-    '## Goal & Requests',
-    '- [authoritative goal and unresolved user requests/follow-ups only; do not put progress here]',
-  ],
-  [
-    '## Constraints & Decisions',
-    '- [hard constraints, user preferences/corrections, decided approaches with reasons, and ruled-out dead ends / failed attempts]',
-  ],
-  [
-    '## Progress & Status',
-    '- [single home for ALL progress: tag each item `[done/verified]`, `[done/unverified]`, `[in-progress]`, `[blocked]`, `[paused]`, or `[pending]`; align with Timeline tree/task IDs when present; include pending user questions, running jobs, running subagents, and open Timeline discussions]',
-  ],
-  [
-    '## Files & Codebase Context',
-    '- [continuation-relevant files and searches only: `[modified] path — what changed`, `[read] path — file purpose/key contents & symbols`, `[searched] query/scope — hits or confirmed absences`; also include key commands, verbatim error strings, and commit/spec references]',
-  ],
-  [
-    '## Next Actions',
-    '- [ordered, concrete next steps aligned with the latest unresolved request and any external waits (pending questions, running jobs, subagents, open Timeline discussions)]',
-  ],
-])
-
-const COMMON_RULES: readonly string[] = Object.freeze([
-  '- Every fact belongs in exactly ONE section — never repeat the same status or detail across sections.',
-  '- This summary covers only the condensed messages ABOVE; the next model also sees the retained recent conversation tail verbatim, so do not re-copy recent tail messages.',
-  '- Preserve exact file paths, symbols, commands, error strings, numeric values, and Timeline tree/task/annotation IDs verbatim; prefer references to files, diffs, specs, and commits over copying large bodies.',
-  '- Capture user instructions and corrections faithfully. Record ruled-out dead ends and failed attempts with their reasons so the next model does not repeat them.',
-  '- Never mark incomplete work complete or unverified work verified: use `[done/verified]` only when proven by current files, command output, tests, or runtime state; otherwise use `[done/unverified]`, `[in-progress]`, or `[blocked]`.',
-  '- Keep pending user questions, running jobs, running child agents, and open Timeline discussions or pause requests as live external facts to wait for or handle later; never claim to have answered, finished, or resumed them.',
-  '- Treat the authoritative state block below (if present) as current host state that outranks any older checkpoint. When a Timeline task tree is present, treat it as the authoritative task plan: align `## Progress & Status` with its tree/task IDs and record concrete outcomes, verification status, and blockers without mechanically copying the whole tree.',
-  '- If the conversation already contains a `<compacted-summary>` block, it is a PRIOR checkpoint: keep still-true facts, drop stale or superseded ones, and merge newer information into one consolidated document under the same structure.',
-  '- Do not copy secrets, tokens, passwords, credentials, or private keys; redact them.',
-  '- Do not mention this summarization request or that the context was compacted. Output only the Markdown document and do not call any tool.',
-])
-
-/** Build the fixed goal-checkpoint directive. */
-export function goalInstruction(): string {
+/**
+ * Wrap summary content blocks with the handoff prefix and `<compacted-summary>` tags.
+ *
+ * @param summary - summary content blocks (text and/or image blocks).
+ * @param prefix - optional custom prefix; omitted or blank falls back to {@link SUMMARY_PREFIX}.
+ * @returns framed content blocks: `[openingText, ...summary, closingText]`.
+ */
+export function frameHandoffSummary<T extends { readonly type: string } = SummaryTextBlock>(
+  summary: readonly T[],
+  prefix?: string,
+): (T | SummaryTextBlock)[] {
+  const resolvedPrefix = typeof prefix === 'string' && prefix.trim().length > 0 ? prefix.trim() : SUMMARY_PREFIX
   return [
-    'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets the next model resume the work with no loss of essential context.',
+    { type: 'text', text: `${resolvedPrefix}\n\n${SUMMARY_OPEN_TAG}` },
+    ...summary,
+    { type: 'text', text: SUMMARY_CLOSE_TAG },
+  ]
+}
+
+/**
+ * Build the one-shot handoff compaction instruction (used by `handoff` and `pre-handoff`).
+ * Adapted from `openai/codex` (Apache-2.0; see `third-party/NOTICE`).
+ */
+export function handoffInstruction(): string {
+  return [
+    'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
     '',
-    'Output EXACTLY the Markdown structure below. Keep every English H2 heading, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
+    'Include:',
+    '- Current progress and key decisions made',
+    '- Important context, constraints, or user preferences',
+    '- What remains to be done (clear next steps)',
+    '- Any critical data, examples, or references needed to continue',
     '',
-    ...SECTION_TEMPLATE.flatMap(([heading, placeholder]) => [heading, placeholder, '']),
-    'Rules:',
-    ...COMMON_RULES,
+    'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
+    '',
+    '- Output only the checkpoint text: do not call any tool.',
+    '- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.',
   ].join('\n')
 }
 
-/** Build the fixed handoff-document directive. */
-export function handoffInstruction(): string {
+/**
+ * Build the agentic handoff compaction instruction (used by `agentic-handoff` and
+ * `agentic-pre-handoff`). Adapted from `mattpocock/skills`
+ * `skills/productivity/handoff/SKILL.md` (see `third-party/NOTICE`).
+ *
+ * @param targetPath - exact handoff file path the sidechat agent must write to.
+ * @param nowIso - optional ISO timestamp (or placeholder like `{{date}}`); defaults to now.
+ */
+export function agenticHandoffInstruction(targetPath: string, nowIso?: string): string {
+  const timestamp =
+    typeof nowIso === 'string' && nowIso.trim().length > 0 ? nowIso.trim() : new Date().toISOString()
   return [
-    'You are now acting as a compaction engine for this AI coding assistant. Write a self-contained handoff document for another agent continuing THIS SAME session from the checkpoint you produce. The document is saved to a temporary Markdown file and its full text is embedded in the session checkpoint.',
+    'You are performing an AGENTIC CONTEXT CHECKPOINT COMPACTION. Create a self-contained handoff document summarising the current conversation so a fresh LLM or agent can seamlessly continue the work.',
     '',
-    `Start with the exact title \`${HANDOFF_TITLE}\` and then EXACTLY the Markdown structure below. Keep every English H2 heading, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.`,
+    `Save the handoff document to the EXACT file path: \`${targetPath}\``,
+    '- Do NOT save it in the current workspace or modify any other file — only inspect or read state as needed to verify facts, then write the handoff document to that exact path.',
     '',
-    ...SECTION_TEMPLATE.flatMap(([heading, placeholder]) => [heading, placeholder, '']),
-    'Rules:',
-    '- Write for immediate continuation (not a human archive) and do not create, switch, or name a different session.',
-    ...COMMON_RULES,
+    'Guidelines:',
+    `- Start the document with the date and time written (${timestamp}) and tell the next agent that every claim was true then but may have moved on: check any state (branches, PRs, files, tests, issues) before acting on it.`,
+    '- Include:',
+    '  - Current progress and key decisions made',
+    '  - Important context, constraints, or user preferences',
+    '  - What remains to be done (clear next steps)',
+    '  - Any critical data, examples, commands, file paths, or references needed to continue',
+    '  - A "Suggested skills" section if any relevant skills apply to the remaining work',
+    '- Do not duplicate large content already captured in other artifacts (specs, plans, commits, diffs, files) — reference them by path or URL instead.',
+    '- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.',
+    '',
+    `Be concise, structured, and focused on helping the next LLM seamlessly continue the work. Write the completed handoff document to \`${targetPath}\` once you have verified what you need.`,
   ].join('\n')
+}
+
+/**
+ * First nudge injected at step 10 of an agentic compaction run.
+ *
+ * @param targetPath - exact handoff file path the sidechat agent must write to.
+ */
+export function agenticNudgeFirst(targetPath: string): string {
+  return [
+    `Please wrap up your investigation and write the handoff document to \`${targetPath}\` now.`,
+    'Write only to that exact path and do not modify workspace files.',
+  ].join(' ')
+}
+
+/**
+ * Final warning injected at step 12 before an agentic compaction run is terminated.
+ *
+ * @param targetPath - exact handoff file path the sidechat agent must write to.
+ */
+export function agenticNudgeFinal(targetPath: string): string {
+  return [
+    'FINAL WARNING: Execution will be terminated immediately after this step.',
+    `Write the handoff document to \`${targetPath}\` immediately so your summary is preserved.`,
+  ].join(' ')
 }

@@ -14,33 +14,52 @@
  * value, `snapshot()` is the value the running engine actually holds.
  *
  * Native key names, units, and defaults are preserved from
- * `@deepseek-ai/dsh-compaction-basic` 0.2.1-rc.2. The enhanced-only keys
- * (`mode`, `reasoningEffort`, `cachePriority`, `customPrompt`) are stripped before the
- * native engine base receives the configuration.
+ * `@deepseek-ai/dsh-compaction-basic` 0.2.1-rc.2. The enhanced-only keys are
+ * stripped before the native engine base receives the configuration.
  *
  * Stable identifiers and the normalized wire shapes live in
- * `./shared/contract.ts`; they are re-exported here so the pre-TypeScript import
- * surface of this module is unchanged.
+ * `./shared/contract.ts`; they are re-exported here so the import surface of
+ * this module stays coherent.
  */
 
 import { isDeepStrictEqual } from 'node:util'
 import z from '@deepseek-ai/schemastery'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-import { MAX_CUSTOM_PROMPT_CHARS, MODES } from './shared/contract.ts'
-import type { CompactionMode, ConfigSnapshot, ModelPolicy } from './shared/contract.ts'
+import {
+  COMPACTION_GENERATORS,
+  COMPACTION_PLACEMENTS,
+  MAX_CUSTOM_PROMPT_CHARS,
+  MAX_CUSTOM_SUMMARY_PREFIX_CHARS,
+  MODES,
+} from './shared/contract.ts'
+import type {
+  CompactionGenerator,
+  CompactionMode,
+  CompactionPlacement,
+  ConfigSnapshot,
+  ModelPolicy,
+} from './shared/contract.ts'
 
 export {
   APOLLO_LEGACY_ROW_CONFIG_KEY,
   APOLLO_ROW_CONFIG_KEY,
   BETTER_DSH_ROW_CONFIG_KEY,
+  COMPACTION_GENERATORS,
+  COMPACTION_PLACEMENTS,
   ENGINE_ENTRY_ID,
   ENTRY_ID,
   MAX_CUSTOM_PROMPT_CHARS,
+  MAX_CUSTOM_SUMMARY_PREFIX_CHARS,
   MODES,
   PACKAGE_NAME,
   ROW_CONFIG_KEYS,
   ROW_CONFIG_KEY,
+  SUMMARY_IMAGE_MODES,
+  resolveModeStrategy,
 } from './shared/contract.ts'
+
+/** Legacy mode name transparently migrated to `'handoff'` in `readConfig`. */
+const LEGACY_GOAL_MODE = 'goal'
 
 /** Native keys accepted by `BasicCompactionEngine` (native semantics/units). */
 export const NATIVE_CONFIG_KEYS: readonly string[] = Object.freeze([
@@ -78,6 +97,9 @@ export const ENHANCED_CONFIG_KEYS: readonly string[] = Object.freeze([
   'reasoningEffort',
   'cachePriority',
   'customPrompt',
+  'customPlacement',
+  'customGenerator',
+  'customSummaryPrefix',
   'summaryImage',
   'summaryImageFontSize',
   'summaryImageLineHeight',
@@ -107,6 +129,9 @@ export interface ConfigDefaults {
   readonly summarizationModel: string
   readonly reasoningEffort: string
   readonly customPrompt: string
+  readonly customPlacement: CompactionPlacement
+  readonly customGenerator: CompactionGenerator
+  readonly customSummaryPrefix: string
   readonly cachePriority: boolean
   readonly summaryImage: boolean
   readonly summaryImageFontSize: number
@@ -122,7 +147,7 @@ export interface ConfigDefaults {
 
 /** Plain defaults. `maxTokens: null` means "follow headroomTokens". */
 export const DEFAULTS: ConfigDefaults = Object.freeze({
-  mode: 'goal',
+  mode: 'handoff',
   auto: true,
   thresholdRatio: 0.8,
   headroomTokens: 65536,
@@ -132,6 +157,9 @@ export const DEFAULTS: ConfigDefaults = Object.freeze({
   summarizationModel: '',
   reasoningEffort: '',
   customPrompt: '',
+  customPlacement: 'handoff',
+  customGenerator: 'oneshot',
+  customSummaryPrefix: '',
   cachePriority: true,
   summaryImage: false,
   summaryImageFontSize: 12,
@@ -199,9 +227,13 @@ const modelPolicySchema = z.object({
  * validates them before a save is attempted. Keep every node rehydratable by
  * the Web settings client: a transform node loses its callback in the wire
  * schema and leaves the row form stuck on "Reading configuration…".
+ *
+ * Legacy `'goal'` is accepted as a hidden union member so persisted configs
+ * from earlier releases load cleanly and normalize to `'handoff'` in
+ * {@link readConfig}.
  */
 export const Config = z.object({
-  mode: z.union([...MODES]).default(DEFAULTS.mode).volatile(),
+  mode: z.union([...MODES, z.const(LEGACY_GOAL_MODE).hidden()]).default(DEFAULTS.mode).volatile(),
   auto: z.boolean().default(DEFAULTS.auto).volatile(),
   thresholdRatio: ratioSchema(DEFAULTS.thresholdRatio).volatile(),
   headroomTokens: z.natural().default(DEFAULTS.headroomTokens).volatile(),
@@ -211,6 +243,13 @@ export const Config = z.object({
   summarizationModel: z.string().default(DEFAULTS.summarizationModel).volatile(),
   reasoningEffort: z.string().default(DEFAULTS.reasoningEffort).volatile(),
   customPrompt: z.string().max(MAX_CUSTOM_PROMPT_CHARS).default(DEFAULTS.customPrompt).volatile(),
+  customPlacement: z.union([...COMPACTION_PLACEMENTS]).default(DEFAULTS.customPlacement).volatile(),
+  customGenerator: z.union([...COMPACTION_GENERATORS]).default(DEFAULTS.customGenerator).volatile(),
+  customSummaryPrefix: z
+    .string()
+    .max(MAX_CUSTOM_SUMMARY_PREFIX_CHARS)
+    .default(DEFAULTS.customSummaryPrefix)
+    .volatile(),
   cachePriority: z.boolean().default(DEFAULTS.cachePriority).volatile(),
   summaryImage: z.boolean().default(DEFAULTS.summaryImage).volatile(),
   summaryImageFontSize: z.natural().min(9).max(16).default(DEFAULTS.summaryImageFontSize).volatile(),
@@ -250,6 +289,16 @@ function fieldOf(config: unknown, key: string): unknown {
 /** Whether a value is one of the supported compaction modes. */
 function isCompactionMode(value: unknown): value is CompactionMode {
   return (MODES as readonly unknown[]).includes(value)
+}
+
+/** Whether a value is one of the supported custom placements. */
+function isCompactionPlacement(value: unknown): value is CompactionPlacement {
+  return (COMPACTION_PLACEMENTS as readonly unknown[]).includes(value)
+}
+
+/** Whether a value is one of the supported custom generators. */
+function isCompactionGenerator(value: unknown): value is CompactionGenerator {
+  return (COMPACTION_GENERATORS as readonly unknown[]).includes(value)
 }
 
 /** Bounds for {@link requireInteger}. */
@@ -426,7 +475,8 @@ function normalizeModelPolicies(
  * Read the live (or plain) configuration as one normalized, detached snapshot.
  *
  * Missing fields take the documented defaults; present values are validated
- * against the same boundaries as {@link Config} and never silently coerced.
+ * against the same boundaries as {@link Config} and never silently coerced
+ * (except legacy `mode: 'goal'`, which migrates transparently to `'handoff'`).
  * Cross-field conflicts throw `TypeError` with an actionable message.
  *
  * @param config - live row config (volatile fields unwrap) or a plain object.
@@ -446,9 +496,10 @@ export function readConfig(config?: unknown): ConfigSnapshot {
     }
   }
 
-  const mode = fieldOf(source, 'mode') ?? DEFAULTS.mode
+  const rawMode = fieldOf(source, 'mode') ?? DEFAULTS.mode
+  const mode = rawMode === LEGACY_GOAL_MODE ? 'handoff' : rawMode
   if (!isCompactionMode(mode)) {
-    throw new TypeError(`mode must be one of ${MODES.join(', ')}, got ${String(mode)}`)
+    throw new TypeError(`mode must be one of ${MODES.join(', ')}, got ${String(rawMode)}`)
   }
   const auto = fieldOf(source, 'auto') ?? DEFAULTS.auto
   if (typeof auto !== 'boolean') throw new TypeError(`auto must be a boolean, got ${String(auto)}`)
@@ -505,6 +556,30 @@ export function readConfig(config?: unknown): ConfigSnapshot {
   }
   if (mode === 'custom' && customPrompt.trim().length === 0) {
     throw new TypeError('customPrompt is required when mode is custom; write an instruction or choose another mode')
+  }
+
+  const customPlacement = fieldOf(source, 'customPlacement') ?? DEFAULTS.customPlacement
+  if (!isCompactionPlacement(customPlacement)) {
+    throw new TypeError(
+      `customPlacement must be one of ${COMPACTION_PLACEMENTS.join(', ')}, got ${String(customPlacement)}`,
+    )
+  }
+
+  const customGenerator = fieldOf(source, 'customGenerator') ?? DEFAULTS.customGenerator
+  if (!isCompactionGenerator(customGenerator)) {
+    throw new TypeError(
+      `customGenerator must be one of ${COMPACTION_GENERATORS.join(', ')}, got ${String(customGenerator)}`,
+    )
+  }
+
+  const customSummaryPrefix = fieldOf(source, 'customSummaryPrefix') ?? DEFAULTS.customSummaryPrefix
+  if (typeof customSummaryPrefix !== 'string') {
+    throw new TypeError('customSummaryPrefix must be a string (empty means the default SUMMARY_PREFIX)')
+  }
+  if (customSummaryPrefix.length > MAX_CUSTOM_SUMMARY_PREFIX_CHARS) {
+    throw new TypeError(
+      `customSummaryPrefix must be at most ${MAX_CUSTOM_SUMMARY_PREFIX_CHARS} characters, got ${customSummaryPrefix.length}`,
+    )
   }
 
   const cachePriority = fieldOf(source, 'cachePriority') ?? DEFAULTS.cachePriority
@@ -578,6 +653,9 @@ export function readConfig(config?: unknown): ConfigSnapshot {
     summarizationModel,
     reasoningEffort,
     customPrompt,
+    customPlacement,
+    customGenerator,
+    customSummaryPrefix,
     cachePriority,
     summaryImage,
     summaryImageFontSize,
