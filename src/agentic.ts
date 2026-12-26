@@ -91,6 +91,7 @@ export interface CompactionToolExecution {
   readonly name: string
   readonly arguments: unknown
   readonly host?: unknown
+  readonly parent?: unknown
 }
 
 /** Monotonic guard callback compatible with `@deepseek-ai/dsh-tools` `ToolGuard`. */
@@ -100,6 +101,15 @@ export type CompactionToolGuard = (execution: Readonly<CompactionToolExecution>)
 interface SidechatToolsService {
   guard(guard: CompactionToolGuard): () => void
 }
+
+/** Structural `sandboxPolicy` face used to grant write access to the handoff directory only. */
+interface SidechatSandboxPolicyService {
+  registerWritableRoot?(session: Session, directory: string): () => void
+  resolve?(options?: { readonly session?: Session }): { readonly mode?: string } | undefined
+}
+
+/** Reserved DSH PTC root program entry name (`@deepseek-ai/dsh-tools` `RUN_CODE_NAME`). */
+const RUN_CODE_NAME = 'run_code'
 
 /** Known file-write / file-edit / patch tool names (lowercased). */
 const FILE_MUTATION_TOOLS = new Set([
@@ -136,6 +146,7 @@ const FILE_MUTATION_TOOLS = new Set([
 /** Known shell / command execution tool names (lowercased). */
 const SHELL_TOOLS = new Set([
   'bash',
+  'pwsh',
   'shell',
   'exec',
   'run_command',
@@ -168,7 +179,7 @@ const ALWAYS_DENIED_TOOLS = new Set([
   'chown',
   'cp',
   'copy_file',
-  // Interactive / user-blocking tools
+  // Interactive / user-blocking / plan-review / UI presentation tools
   'ask',
   'ask_user',
   'ask_user_question',
@@ -179,8 +190,11 @@ const ALWAYS_DENIED_TOOLS = new Set([
   'confirm',
   'prompt_user',
   'approval',
-  // Subagent / delegation / scheduling tools
+  'exit_plan_mode',
+  'present',
+  // Subagent / delegation / scheduling / job-control / host-switch tools
   'subagent',
+  'subagent_fork',
   'spawn_subagent',
   'invoke_subagent',
   'delegate',
@@ -188,10 +202,21 @@ const ALWAYS_DENIED_TOOLS = new Set([
   'agent',
   'create_agent',
   'run_agent',
+  'wait_agent',
+  'send_message',
+  'interrupt_agent',
+  'workflow',
+  'run_workflow',
   'swarm',
   'schedule',
   'cron',
   'manage_task',
+  'job_kill',
+  'change_exec_host',
+  // Document / output-writing tools
+  'document_render',
+  'document_convert',
+  'document_recalculate',
   // Goal / todo / timeline / memory mutation tools
   'goal_set',
   'goal_update',
@@ -212,8 +237,8 @@ const ALWAYS_DENIED_TOOLS = new Set([
   'timeline_delete',
   'memory_write',
   'save_memory',
-  // Arbitrary code execution
-  'run_code',
+  // Arbitrary code execution tools (NOTE: DSH's reserved PTC transport `run_code`
+  // is handled separately by `checkPtcProgramSafety` + nested `tools.guard` checks)
   'eval',
   'python',
   'node_eval',
@@ -226,6 +251,7 @@ const READ_ONLY_TOOLS = new Set([
   'read',
   'read_file',
   'readfile',
+  'read_image',
   'view_file',
   'view_file_outline',
   'view_code_item',
@@ -267,8 +293,12 @@ const READ_ONLY_TOOLS = new Set([
   'todos_read',
   'get_todos',
   'list_jobs',
+  'job_list',
   'job_status',
   'job_output',
+  'list_agents',
+  'list_subagent_models',
+  'cordis_inspect',
   'read_terminal',
 ])
 
@@ -669,27 +699,453 @@ export function isReadOnlyShellCommand(command: unknown): boolean {
   return segments.every((segment) => isReadOnlyShellSegment(segment))
 }
 
+/** Pure-utility modules permitted via static import inside a compaction PTC `run_code` program. */
+const SAFE_PTC_IMPORT_MODULES = new Set([
+  'path',
+  'node:path',
+  'url',
+  'node:url',
+  'util',
+  'node:util',
+  'crypto',
+  'node:crypto',
+  'buffer',
+  'node:buffer',
+  'querystring',
+  'node:querystring',
+  'zlib',
+  'node:zlib',
+])
+
+/** Read-only `process.*` properties permitted inside a compaction PTC `run_code` program. */
+const SAFE_PTC_PROCESS_PROPS = new Set([
+  'cwd',
+  'platform',
+  'arch',
+  'version',
+  'versions',
+  'hrtime',
+  'uptime',
+])
+
+/** Host-escape / network / dynamic-eval identifiers blocked outside strings/comments in PTC `run_code`. */
+const FORBIDDEN_PTC_IDENTIFIERS = new Set([
+  'eval',
+  'Function',
+  'globalThis',
+  'global',
+  'Deno',
+  'Bun',
+  'WebAssembly',
+  'fetch',
+  'XMLHttpRequest',
+  'WebSocket',
+])
+
+/** Host-escape property accesses blocked after `.` / `?.` in PTC `run_code`. */
+const FORBIDDEN_PTC_PROPERTIES = new Set([
+  'getBuiltinModule',
+  'dlopen',
+  'binding',
+  'constructor',
+  '__proto__',
+])
+
+/** Lightweight JS/TS token emitted by {@link tokenizePtcCode} (strings/comments stripped, `${...}` scanned). */
+type PtcToken =
+  | { readonly kind: 'id'; readonly value: string }
+  | { readonly kind: 'string'; readonly value: string }
+  | { readonly kind: 'punct'; readonly value: string }
+
+/** Keywords after which `/` starts a regular-expression literal rather than division. */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+  'new',
+  'else',
+  'do',
+])
+
+/** Punctuation after which `/` starts a regular-expression literal rather than division. */
+const REGEX_PRECEDING_PUNCT = new Set([
+  '(',
+  '[',
+  '{',
+  ',',
+  ';',
+  ':',
+  '=',
+  '!',
+  '?',
+  '&',
+  '|',
+  '^',
+  '~',
+  '+',
+  '-',
+  '*',
+  '%',
+  '<',
+  '>',
+  '=>',
+])
+
+/** Read a quoted JS string literal starting at `start`, returning its decoded text and next index. */
+function readJsString(code: string, start: number, quote: "'" | '"'): { value: string; next: number } {
+  let value = ''
+  let i = start + 1
+  while (i < code.length) {
+    const ch = code[i]!
+    if (ch === '\\' && i + 1 < code.length) {
+      value += code[i + 1]!
+      i += 2
+      continue
+    }
+    if (ch === quote) return { value, next: i + 1 }
+    value += ch
+    i += 1
+  }
+  return { value, next: i }
+}
+
+/**
+ * Tokenize JS/TS code for PTC safety inspection:
+ * - Skips line/block comments and regex literals.
+ * - Preserves single/double-quoted strings (and interpolation-free template literals) as `string` tokens.
+ * - Discards template literal raw text while tokenizing `${ ... }` expressions as live code.
+ * This prevents false positives on handoff markdown/code snippets inside string literals while
+ * catching real imports/host-escape calls anywhere in executable code.
+ */
+function tokenizePtcCode(code: string): PtcToken[] {
+  const tokens: PtcToken[] = []
+  const templateBraceDepths: number[] = []
+  let braceDepth = 0
+  let i = 0
+
+  const canStartRegex = (): boolean => {
+    const prev = tokens[tokens.length - 1]
+    if (prev === undefined) return true
+    if (prev.kind === 'punct') return REGEX_PRECEDING_PUNCT.has(prev.value)
+    if (prev.kind === 'id') return REGEX_PRECEDING_KEYWORDS.has(prev.value)
+    return false
+  }
+
+  const scanTemplateChunk = (startIdx: number, isStart: boolean): number => {
+    let raw = ''
+    let idx = startIdx
+    while (idx < code.length) {
+      const ch = code[idx]!
+      if (ch === '\\' && idx + 1 < code.length) {
+        raw += code[idx + 1]!
+        idx += 2
+        continue
+      }
+      if (ch === '`') {
+        if (isStart) tokens.push({ kind: 'string', value: raw })
+        return idx + 1
+      }
+      if (ch === '$' && code[idx + 1] === '{') {
+        templateBraceDepths.push(braceDepth)
+        braceDepth += 1
+        tokens.push({ kind: 'punct', value: '${' })
+        return idx + 2
+      }
+      raw += ch
+      idx += 1
+    }
+    return idx
+  }
+
+  while (i < code.length) {
+    const ch = code[i]!
+    const next = code[i + 1]
+
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    // Line comment
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < code.length && code[i] !== '\n') i += 1
+      continue
+    }
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1
+      i += 2
+      continue
+    }
+    // Regex literal
+    if (ch === '/' && canStartRegex()) {
+      i += 1
+      let inClass = false
+      while (i < code.length) {
+        const rc = code[i]!
+        if (rc === '\\' && i + 1 < code.length) {
+          i += 2
+          continue
+        }
+        if (rc === '[') inClass = true
+        else if (rc === ']') inClass = false
+        else if (rc === '/' && !inClass) {
+          i += 1
+          while (i < code.length && /[a-zA-Z]/.test(code[i]!)) i += 1
+          break
+        } else if (rc === '\n') {
+          break
+        }
+        i += 1
+      }
+      tokens.push({ kind: 'string', value: '' })
+      continue
+    }
+    // String literal
+    if (ch === "'" || ch === '"') {
+      const str = readJsString(code, i, ch)
+      tokens.push({ kind: 'string', value: str.value })
+      i = str.next
+      continue
+    }
+    // Template literal
+    if (ch === '`') {
+      i = scanTemplateChunk(i + 1, true)
+      continue
+    }
+    // Closing brace of `${ ... }` template interpolation
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1)
+      if (
+        templateBraceDepths.length > 0 &&
+        templateBraceDepths[templateBraceDepths.length - 1] === braceDepth
+      ) {
+        templateBraceDepths.pop()
+        tokens.push({ kind: 'punct', value: '}' })
+        i = scanTemplateChunk(i + 1, false)
+        continue
+      }
+      tokens.push({ kind: 'punct', value: '}' })
+      i += 1
+      continue
+    }
+    if (ch === '{') {
+      braceDepth += 1
+      tokens.push({ kind: 'punct', value: '{' })
+      i += 1
+      continue
+    }
+    // Identifier / keyword
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1
+      while (end < code.length && /[A-Za-z0-9_$]/.test(code[end]!)) end += 1
+      tokens.push({ kind: 'id', value: code.slice(i, end) })
+      i = end
+      continue
+    }
+    // Number literal (skip cleanly so decimals don't look like property `.`)
+    if (/[0-9]/.test(ch)) {
+      let end = i + 1
+      while (end < code.length && /[0-9a-zA-Z._]/.test(code[end]!)) end += 1
+      tokens.push({ kind: 'string', value: '' })
+      i = end
+      continue
+    }
+    // Two-character punctuation relevant to JS syntax
+    if ((ch === '?' && next === '.') || (ch === '=' && next === '>')) {
+      tokens.push({ kind: 'punct', value: ch + next })
+      i += 2
+      continue
+    }
+    tokens.push({ kind: 'punct', value: ch })
+    i += 1
+  }
+
+  return tokens
+}
+
+/**
+ * Inspect a PTC `run_code` program before execution to ensure it cannot bypass
+ * `tools.guard()` via direct Node/Deno/Bun filesystem, process, network, or
+ * dynamic-loader APIs (relevant when `ptc-runtime-node` runs with
+ * `disableNodeApi: false`). Pure JS/TS logic and `tools.*` SDK calls pass
+ * cleanly; every nested `tools.*` call is still independently checked by
+ * {@link createCompactionToolGuard}.
+ */
+export function checkPtcProgramSafety(code: unknown, targetPath: string): string | undefined {
+  if (typeof code !== 'string') {
+    return `Compaction sidechat requires a string \`code\` program for ${RUN_CODE_NAME}.`
+  }
+
+  const guidance =
+    `Use the PTC SDK tools inside ${RUN_CODE_NAME} (e.g. tools.read, tools.grep, tools.glob, tools.bash for read-only inspection, and tools.write to save "${targetPath}").`
+  const tokens = tokenizePtcCode(code)
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!
+    const prev = i > 0 ? tokens[i - 1] : undefined
+    const next = i + 1 < tokens.length ? tokens[i + 1] : undefined
+    const isPropAccess = prev?.kind === 'punct' && (prev.value === '.' || prev.value === '?.')
+    const isObjectKey =
+      next?.kind === 'punct' &&
+      next.value === ':' &&
+      prev?.kind === 'punct' &&
+      (prev.value === '{' || prev.value === ',')
+
+    if (tok.kind === 'string') {
+      // Block computed bracket lookups targeting forbidden properties (e.g. `(() => {})['constructor']`, `obj['__proto__']`),
+      // while allowing plain string array literals like `const keys = ['constructor', '__proto__']`.
+      if (
+        FORBIDDEN_PTC_PROPERTIES.has(tok.value) &&
+        prev?.kind === 'punct' &&
+        prev.value === '[' &&
+        next?.kind === 'punct' &&
+        next.value === ']'
+      ) {
+        const beforeBracket = i >= 2 ? tokens[i - 2] : undefined
+        const isIndexingTarget =
+          beforeBracket !== undefined &&
+          (beforeBracket.kind === 'string' ||
+            (beforeBracket.kind === 'id' && !REGEX_PRECEDING_KEYWORDS.has(beforeBracket.value)) ||
+            (beforeBracket.kind === 'punct' &&
+              (beforeBracket.value === ')' || beforeBracket.value === ']')))
+        if (isIndexingTarget) {
+          return `Computed property ["${tok.value}"] is not permitted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+        }
+      }
+      continue
+    }
+
+    if (tok.kind !== 'id') continue
+
+    // Block dangerous property lookups like `fn.constructor(...)` or `p.getBuiltinModule(...)`.
+    if (isPropAccess) {
+      if (FORBIDDEN_PTC_PROPERTIES.has(tok.value)) {
+        return `Property ".${tok.value}" is not permitted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+      }
+      continue
+    }
+
+    if (isObjectKey) continue
+
+    // 1. Static and dynamic `import`
+    if (tok.value === 'import') {
+      if (next?.kind === 'punct' && next.value === '(') {
+        const arg = tokens[i + 2]
+        const close = tokens[i + 3]
+        if (
+          arg?.kind === 'string' &&
+          close?.kind === 'punct' &&
+          close.value === ')' &&
+          SAFE_PTC_IMPORT_MODULES.has(arg.value)
+        ) {
+          continue
+        }
+        return `Direct module import is restricted inside ${RUN_CODE_NAME} during compaction sidechat (only pure utility modules are allowed; do not import filesystem/process/network modules). ${guidance}`
+      }
+      if (next?.kind === 'punct' && next.value === '.') {
+        return `\`import.meta\` is not permitted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+      }
+      if (next?.kind === 'string') {
+        if (SAFE_PTC_IMPORT_MODULES.has(next.value)) continue
+        return `Importing "${next.value}" is not permitted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+      }
+      // Static `import ... from 'specifier'`
+      let specifier: string | undefined
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        const candidate = tokens[j]!
+        if (candidate.kind === 'punct' && candidate.value === ';') break
+        if (candidate.kind === 'id' && candidate.value === 'from') {
+          const modTok = tokens[j + 1]
+          if (modTok?.kind === 'string') specifier = modTok.value
+          break
+        }
+      }
+      if (specifier !== undefined && SAFE_PTC_IMPORT_MODULES.has(specifier)) continue
+      return `Direct module import is restricted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+    }
+
+    // 2. `require` (both direct `require(...)` and aliasing `const r = require`)
+    if (tok.value === 'require') {
+      return `\`require\` is not permitted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+    }
+
+    // 3. `process`: permit only explicit read-only metadata accesses (`process.cwd()`, `process.platform`, etc.).
+    if (tok.value === 'process') {
+      const propTok = tokens[i + 2]
+      if (
+        next?.kind === 'punct' &&
+        (next.value === '.' || next.value === '?.') &&
+        propTok?.kind === 'id' &&
+        SAFE_PTC_PROCESS_PROPS.has(propTok.value)
+      ) {
+        continue
+      }
+      return `Direct \`process\` access is restricted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+    }
+
+    // 4. Host-escape / network / dynamic-code globals
+    if (FORBIDDEN_PTC_IDENTIFIERS.has(tok.value)) {
+      return `Global "${tok.value}" is not permitted inside ${RUN_CODE_NAME} during compaction sidechat. ${guidance}`
+    }
+  }
+
+  return undefined
+}
+
 /**
  * Build the monotonic `tools.guard()` callback for an agentic compaction
  * sidechat. Keeps tool schemas untouched (no `tools.restrict()`, preserving
  * 100% KV cache) while enforcing workspace safety at execution time:
- * - Allows read-only inspection tools.
+ * - Allows DSH's reserved PTC root entry (`run_code`, `exec.parent === undefined`)
+ *   after checking {@link checkPtcProgramSafety} and rejecting sandbox escalations;
+ *   every nested `tools.*` call inside `run_code` still flows back through this
+ *   exact guard!
+ * - Allows read-only inspection tools (and `goal` with `action: 'get'`).
  * - Allows file write/edit/patch tools ONLY when every target path resolves to
  *   the exact designated `targetPath` (`handoff_v{n}.md`) on the local host.
- * - Allows shell commands ONLY when they pass {@link isReadOnlyShellCommand}.
+ * - Allows foreground shell commands ONLY when they pass {@link isReadOnlyShellCommand}.
  * - Denies destructive FS, interactive/user-blocking, subagent/delegation,
- *   goal/todo/timeline mutation, code execution, and unknown tools fail-closed.
+ *   goal/todo/timeline mutation, code execution, sandbox escalations, and
+ *   unknown tools fail-closed.
  */
 export function createCompactionToolGuard(targetPath: string, cwd?: string): CompactionToolGuard {
   const canonicalTarget = canonicalFilePath(targetPath, cwd)
 
   return (exec: Readonly<CompactionToolExecution>): string | undefined => {
     const tool = exec.name.trim().toLowerCase()
+    const args =
+      exec.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
+        ? (exec.arguments as Record<string, unknown>)
+        : undefined
+
+    // 0. DSH reserved PTC root transport (`run_code`): allow root calls only after program safety check.
+    //    Nested calls dispatched from inside `run_code` carry `exec.parent` and are checked below.
+    if (tool === RUN_CODE_NAME) {
+      if (exec.parent !== undefined) {
+        return `Nested "${exec.name}" calls are not permitted during compaction sidechat.`
+      }
+      if (args?.sandbox_permissions !== undefined) {
+        return `Sandbox escalation is disabled during compaction sidechat. Run ${RUN_CODE_NAME} without \`sandbox_permissions\` and write the handoff document to "${targetPath}".`
+      }
+      return checkPtcProgramSafety(args?.code, targetPath)
+    }
 
     // 1. File-write / edit / patch tools: allow ONLY the exact designated targetPath on local host.
     if (FILE_MUTATION_TOOLS.has(tool)) {
       if (exec.host !== undefined) {
         return `Compaction sidechat must write the handoff document locally to "${targetPath}", not on a remote host.`
+      }
+      if (args?.sandbox_permissions !== undefined) {
+        return `Sandbox escalation is disabled during compaction sidechat. Write the handoff document directly to "${targetPath}" without \`sandbox_permissions\`.`
       }
       const paths = extractTargetPaths(exec.arguments)
       if (paths === null) {
@@ -703,28 +1159,39 @@ export function createCompactionToolGuard(targetPath: string, cwd?: string): Com
       return undefined
     }
 
-    // 2. Shell / command execution tools: allow only strictly read-only inspection commands.
+    // 2. Shell / command execution tools: allow only strictly read-only foreground inspection commands.
     if (SHELL_TOOLS.has(tool)) {
-      const args = exec.arguments as Record<string, unknown> | null | undefined
+      if (args?.sandbox_permissions !== undefined) {
+        return `Sandbox escalation is disabled during compaction sidechat. Use read-only inspection commands without \`sandbox_permissions\`.`
+      }
+      if (args?.background === true) {
+        return `Background shell jobs are disabled during compaction sidechat. Run only short, read-only foreground commands.`
+      }
       const command =
-        args !== null && typeof args === 'object'
+        args !== undefined
           ? (args.command ?? args.cmd ?? args.script ?? args.CommandLine)
           : undefined
       if (isReadOnlyShellCommand(command)) return undefined
       return `Compaction sidechat only permits read-only inspection commands. Do not run mutating shell commands; write the handoff document to "${targetPath}" using a file-write tool.`
     }
 
-    // 3. Always-denied tools (destructive FS, interactive user prompts, subagents, state mutations, code eval).
+    // 3. Better DSH `goal` tool: allow read-only `action: 'get'` only; deny all mutations.
+    if (tool === 'goal') {
+      if (args?.action === 'get') return undefined
+      return `Tool "goal" may only be called with action "get" during compaction sidechat. Inspect read-only state if needed and write the handoff document to "${targetPath}".`
+    }
+
+    // 4. Always-denied tools (destructive FS, interactive user prompts, subagents, state mutations, code eval).
     if (ALWAYS_DENIED_TOOLS.has(tool)) {
       return `Tool "${exec.name}" is disabled during compaction sidechat. Inspect read-only state if needed and write the handoff document to "${targetPath}".`
     }
 
-    // 4. Explicitly allowed read-only / inspection tools.
+    // 5. Explicitly allowed read-only / inspection tools.
     if (READ_ONLY_TOOLS.has(tool)) {
       return undefined
     }
 
-    // 5. Unknown tools: fail-closed unless clearly read-only with no mutating verb.
+    // 6. Unknown tools: fail-closed unless clearly read-only with no mutating verb.
     if (!MUTATING_TOOL_VERBS_RE.test(tool) && READ_ONLY_TOOL_VERBS_RE.test(tool)) {
       return undefined
     }
@@ -859,6 +1326,7 @@ export async function runAgenticHandoff(
   let handle: AgentHandle | undefined
   let usage: TokenUsage | undefined
   let removeAbortListener: (() => void) | undefined
+  let disposeWritableRoot: (() => void) | undefined
 
   markCompactionSidechat(childId)
   try {
@@ -890,16 +1358,62 @@ export async function runAgenticHandoff(
         // 2. Align model & reasoningEffort explicitly (overrides inherited request/header lastUsed when needed).
         childAgent.model?.select?.(selection)
 
-        // 3. Install monotonic execution guard without restricting tool schemas.
+        // 3. Grant the sidechat session write access to the handoff directory only
+        //    under DSH's file sandbox (`workspace-write` / `read-only`). The monotonic
+        //    `tools.guard()` installed below still forbids writing to any workspace file
+        //    and permits writes ONLY to `targetPath`.
+        const sandboxPolicy = optionalService<SidechatSandboxPolicyService>(childCtx, 'sandboxPolicy')
+        if (sandboxPolicy !== undefined) {
+          const canonicalTargetDir = dirname(canonicalFilePath(targetPath, childHeader.cwd))
+          if (typeof sandboxPolicy.resolve === 'function') {
+            try {
+              const resolved = sandboxPolicy.resolve({ session: childAgent.session })
+              if (resolved?.mode === 'read-only') {
+                const dynamicSession = childAgent.session as unknown as {
+                  append(type: string, data: unknown): unknown
+                }
+                dynamicSession.append('sandbox/mode', { mode: 'workspace-write' })
+              }
+            } catch {
+              // Best-effort: hosts without sandbox/mode event support simply continue.
+            }
+          }
+          if (typeof sandboxPolicy.registerWritableRoot === 'function') {
+            try {
+              const disposer = sandboxPolicy.registerWritableRoot(childAgent.session, canonicalTargetDir)
+              if (typeof disposer === 'function') {
+                let rootDisposed = false
+                const releaseRoot = (): void => {
+                  if (rootDisposed) return
+                  rootDisposed = true
+                  disposer()
+                }
+                disposeWritableRoot = releaseRoot
+                if (typeof childCtx.effect === 'function') {
+                  childCtx.effect(() => releaseRoot, 'better-compact: sidechat writable root')
+                }
+              }
+            } catch (error) {
+              ctx.logger?.warn?.(
+                `better-compact: could not register writable root for agentic handoff (${errorChain(error)})`,
+              )
+            }
+          }
+        }
+
+        // 4. Install monotonic execution guard without restricting tool schemas.
         const tools = optionalService<SidechatToolsService>(childCtx, 'tools')
         tools?.guard(createCompactionToolGuard(targetPath, childHeader.cwd))
 
-        // 4. Step counter, two-stage nudges (step 10 & step 12), turn-stopping nudge, and step-12 cap.
+        // 5. Step counter, two-stage nudges (step 10 & step 12), turn-stopping nudge, and step-12 cap.
         let stepCount = 0
         let firstNudgeSent = false
         let finalNudgeSent = false
 
-        childCtx.on('agent/pre-step', async (_payload, next) => {
+        childCtx.on('agent/pre-step', async (payload, next) => {
+          if (payload?.agent !== undefined && payload.agent !== childAgent) {
+            return next()
+          }
           stepCount += 1
           if (stepCount > AGENTIC_MAX_STEPS) {
             childAgent.cancel({ kind: 'hook', reason: 'compaction-step-limit' })
@@ -940,7 +1454,8 @@ export async function runAgenticHandoff(
           return decision
         })
 
-        childCtx.on('agent/turn-stopping', async () => {
+        childCtx.on('agent/turn-stopping', async (payload) => {
+          if (payload?.agent !== undefined && payload.agent !== childAgent) return
           if (signal?.aborted === true) return
           if ((await readVerifiedHandoffFile(targetPath)) !== null) return
           if (stepCount >= AGENTIC_MAX_STEPS) return
@@ -997,6 +1512,11 @@ export async function runAgenticHandoff(
     return null
   } finally {
     removeAbortListener?.()
+    try {
+      disposeWritableRoot?.()
+    } catch {
+      // Best-effort cleanup; handle.dispose() also tears down childCtx effects.
+    }
     try {
       await handle?.dispose()
     } catch (disposeError) {

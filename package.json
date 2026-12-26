@@ -1,6 +1,6 @@
 {
   "name": "dsh-better-compact",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Independent DSH compaction plugin: native, handoff, pre-handoff, agentic-handoff, agentic-pre-handoff, and custom checkpoints with a read-only inspect API.",
   "license": "Apache-2.0",
   "repository": {

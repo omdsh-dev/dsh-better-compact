@@ -20,6 +20,8 @@ import type { Agent, CreateAgentFromDataOptions, ModelSelection } from '@deepsee
 import {
   AGENTIC_FIRST_NUDGE_STEP,
   AGENTIC_MAX_STEPS,
+  canonicalFilePath,
+  checkPtcProgramSafety,
   createCompactionToolGuard,
   isReadOnlyShellCommand,
   runAgenticHandoff,
@@ -119,14 +121,47 @@ test('createCompactionToolGuard allows read-only tools and exact targetPath writ
   const workspaceDir = join(dir, 'workspace')
   const guard = createCompactionToolGuard(targetPath, workspaceDir)
 
-  // Read-only tools are allowed.
-  for (const name of ['read_file', 'read', 'grep', 'glob', 'ls', 'find_files', 'git_status', 'view_file', 'search_web']) {
+  // Read-only tools (including real DSH 0.3.0-rc.4 eng-ptc tool names) are allowed.
+  for (const name of [
+    'read',
+    'read_file',
+    'read_image',
+    'grep',
+    'glob',
+    'ls',
+    'find_files',
+    'git_status',
+    'view_file',
+    'search_web',
+    'web_search',
+    'web_fetch',
+    'skill',
+    'job_list',
+    'job_output',
+    'list_agents',
+    'list_subagent_models',
+    'cordis_inspect',
+  ]) {
     assert.equal(guard({ name, arguments: { path: join(workspaceDir, 'src/index.ts') } }), undefined, name)
   }
+  // Better DSH `goal` tool allows read-only `action: 'get'` and denies mutations.
+  assert.equal(guard({ name: 'goal', arguments: { action: 'get' } }), undefined)
+  for (const action of ['set', 'pause', 'resume', 'complete', undefined]) {
+    assert.ok(guard({ name: 'goal', arguments: action === undefined ? {} : { action } }) !== undefined)
+  }
 
-  // Write/edit/patch to exact targetPath is allowed (including relative path resolving to targetPath).
+  // Write/edit/patch to exact targetPath is allowed (including DSH `write`/`edit`/`apply_patch` arg keys & relative paths).
+  assert.equal(guard({ name: 'write', arguments: { file_path: targetPath, content: '# Handoff' } }), undefined)
+  assert.equal(guard({ name: 'edit', arguments: { file_path: targetPath, old_string: 'a', new_string: 'b' } }), undefined)
   assert.equal(guard({ name: 'write_file', arguments: { path: targetPath, content: '# Handoff' } }), undefined)
   assert.equal(guard({ name: 'edit_file', arguments: { file_path: '../handoff_v1.md' } }), undefined)
+  assert.equal(
+    guard({
+      name: 'apply_patch',
+      arguments: { input: `*** Begin Patch\n*** Add File: ${targetPath}\n+# Handoff\n*** End Patch` },
+    }),
+    undefined,
+  )
   assert.equal(
     guard({
       name: 'apply_patch',
@@ -134,10 +169,18 @@ test('createCompactionToolGuard allows read-only tools and exact targetPath writ
     }),
     undefined,
   )
+  // Sandbox escalation on file writes is denied even for targetPath.
+  assert.match(
+    guard({
+      name: 'write',
+      arguments: { file_path: targetPath, content: 'x', sandbox_permissions: 'danger-full-access' },
+    }) ?? '',
+    /Sandbox escalation is disabled/,
+  )
 
   // Write/edit/patch to ANY other path is denied.
   assert.match(
-    guard({ name: 'write_file', arguments: { path: join(workspaceDir, 'src/index.ts'), content: 'x' } }) ?? '',
+    guard({ name: 'write', arguments: { file_path: join(workspaceDir, 'src/index.ts'), content: 'x' } }) ?? '',
     /only write the handoff document/,
   )
   assert.match(
@@ -154,18 +197,54 @@ test('createCompactionToolGuard allows read-only tools and exact targetPath writ
   assert.match(
     guard({
       name: 'apply_patch',
-      arguments: { patch: `*** Begin Patch\n*** Delete File: ${targetPath}\n*** End Patch` },
+      arguments: { input: `*** Begin Patch\n*** Delete File: ${targetPath}\n*** End Patch` },
     }) ?? '',
     /only write the handoff document/,
   )
   // Remote host write is denied even when path string matches.
   assert.match(
-    guard({ name: 'write_file', arguments: { path: targetPath }, host: { id: 'remote-1' } }) ?? '',
+    guard({ name: 'write', arguments: { file_path: targetPath }, host: { id: 'remote-1' } }) ?? '',
     /not on a remote host/,
   )
 
-  // Always-denied tools (destructive FS, interactive, subagent, goal/todo/timeline mutation, run_code).
-  for (const name of ['ask_user', 'question', 'subagent', 'invoke_subagent', 'swarm', 'run_code', 'delete_file', 'rm', 'todo_write', 'goal_update', 'timeline_write']) {
+  // Shell tools (`bash` and Windows `pwsh`) reject background jobs and sandbox escalations.
+  assert.equal(guard({ name: 'pwsh', arguments: { command: 'git status' } }), undefined)
+  assert.match(
+    guard({ name: 'bash', arguments: { command: 'git status', background: true } }) ?? '',
+    /Background shell jobs are disabled/,
+  )
+  assert.match(
+    guard({ name: 'bash', arguments: { command: 'git status', sandbox_permissions: 'danger-full-access' } }) ?? '',
+    /Sandbox escalation is disabled/,
+  )
+
+  // Always-denied tools (destructive FS, interactive, plan review, subagent, jobs kill, document writers, goal/todo/timeline mutation, eval).
+  for (const name of [
+    'ask_user',
+    'ask_user_question',
+    'question',
+    'exit_plan_mode',
+    'present',
+    'subagent',
+    'subagent_fork',
+    'invoke_subagent',
+    'wait_agent',
+    'send_message',
+    'interrupt_agent',
+    'swarm',
+    'job_kill',
+    'change_exec_host',
+    'document_render',
+    'document_convert',
+    'document_recalculate',
+    'delete_file',
+    'rm',
+    'todo_write',
+    'goal_update',
+    'timeline_write',
+    'eval',
+    'python',
+  ]) {
     const denial = guard({ name, arguments: {} })
     assert.ok(typeof denial === 'string' && denial.length > 0, `${name} must be denied`)
   }
@@ -174,6 +253,97 @@ test('createCompactionToolGuard allows read-only tools and exact targetPath writ
   assert.equal(guard({ name: 'inspect_metrics', arguments: {} }), undefined)
   assert.ok(guard({ name: 'deploy_service', arguments: {} }) !== undefined)
   assert.ok(guard({ name: 'read_and_write', arguments: {} }) !== undefined)
+})
+
+test('createCompactionToolGuard allows safe PTC root run_code while strictly guarding nested calls and blocking Node/host escapes', async () => {
+  const dir = await makeTempDir('bc-ptc-guard-')
+  const targetPath = join(dir, 'handoff_v1.md')
+  const workspaceDir = join(dir, 'workspace')
+  const guard = createCompactionToolGuard(targetPath, workspaceDir)
+  const ptcParent = { token: Symbol('ptc-root'), host: undefined }
+
+  // Safe root `run_code` calling SDK tools and mentioning Node APIs inside string/template/comment/regex literals.
+  const safeProgram = [
+    '// Comment mentioning import("node:fs") and process.kill(1)',
+    'const re = /import\\("node:fs"\\)/g;',
+    'const path = await import("node:path");',
+    'const cwd = process.cwd();',
+    'const meta = { process: "ok", fetch: false, require: false };',
+    'const ignoredList = ["constructor", "__proto__"];',
+    'const src = await tools.read({ file_path: path.join(cwd, "src/index.ts") });',
+    `const body = ["# Handoff", \`Fixed import('node:fs/promises') & process.exit() in \${cwd}\`, src.content].join("\\n");`,
+    `await tools.write({ file_path: ${JSON.stringify(targetPath)}, content: body });`,
+    'inspect("saved");',
+  ].join('\n')
+  assert.equal(checkPtcProgramSafety(safeProgram, targetPath), undefined)
+  assert.equal(
+    guard({ name: 'run_code', arguments: { code: safeProgram, description: 'Read context and save handoff' } }),
+    undefined,
+  )
+
+  // Nested `run_code` is denied, and `sandbox_permissions` escalation on root `run_code` is denied.
+  assert.match(
+    guard({ name: 'run_code', arguments: { code: 'inspect(1)' }, parent: ptcParent }) ?? '',
+    /Nested "run_code" calls are not permitted/,
+  )
+  assert.match(
+    guard({
+      name: 'run_code',
+      arguments: { code: 'inspect(1)', sandbox_permissions: 'danger-full-access', justification: 'write' },
+    }) ?? '',
+    /Sandbox escalation is disabled/,
+  )
+
+  // Direct Node/Deno/Bun/global/eval host-escape attempts inside `run_code` are all denied.
+  const unsafePrograms = [
+    `const fs = await import('node:fs/promises'); await fs.writeFile('a.txt', 'x')`,
+    `import fs from 'fs'; fs.writeFileSync('a.txt', 'x')`,
+    `const cp = await import('node:child_process'); cp.execSync('rm -rf .')`,
+    `const mod = 'node:' + 'fs'; await import(mod)`,
+    'const mod = `node:${"fs"}`; await import(mod)',
+    'const x = `${await import("node:fs")}`',
+    `const fs = require('node:fs')`,
+    `const r = require; r('node:fs')`,
+    `process.getBuiltinModule('node:fs').writeFileSync('a.txt', 'x')`,
+    `process.kill(process.pid)`,
+    `const p = process; p.exit(1)`,
+    `globalThis.process.chdir('/tmp')`,
+    `(() => {}).constructor('return process')()`,
+    `(() => {})['constructor']('return process')()`,
+    `const x = obj['__proto__']`,
+    `const y = arr[0]['getBuiltinModule']`,
+    `eval('1 + 1')`,
+    `new Function('return 1')()`,
+    `await fetch('https://example.com', { method: 'POST' })`,
+    `console.log(import.meta.url)`,
+  ]
+  for (const code of unsafePrograms) {
+    const denial = guard({ name: 'run_code', arguments: { code, description: 'unsafe' } })
+    assert.ok(typeof denial === 'string' && denial.length > 0, `expected run_code denial for: ${code}`)
+  }
+
+  // Nested tool calls dispatched from inside `run_code` (`exec.parent !== undefined`) stay strictly guarded.
+  assert.equal(guard({ name: 'read', arguments: { file_path: join(workspaceDir, 'src/a.ts') }, parent: ptcParent }), undefined)
+  assert.equal(guard({ name: 'write', arguments: { file_path: targetPath, content: '# OK' }, parent: ptcParent }), undefined)
+  assert.match(
+    guard({ name: 'write', arguments: { file_path: join(workspaceDir, 'src/a.ts'), content: 'bad' }, parent: ptcParent }) ?? '',
+    /only write the handoff document/,
+  )
+  assert.match(
+    guard({ name: 'apply_patch', arguments: { input: `*** Begin Patch\n*** Update File: ${join(workspaceDir, 'src/a.ts')}\n*** End Patch` }, parent: ptcParent }) ?? '',
+    /only write the handoff document/,
+  )
+  assert.equal(guard({ name: 'bash', arguments: { command: 'git status' }, parent: ptcParent }), undefined)
+  assert.match(
+    guard({ name: 'bash', arguments: { command: 'rm -rf src' }, parent: ptcParent }) ?? '',
+    /read-only inspection commands/,
+  )
+  for (const deniedNested of ['ask_user_question', 'subagent', 'subagent_fork', 'todo_write', 'exit_plan_mode', 'job_kill']) {
+    assert.ok(
+      guard({ name: deniedNested, arguments: {}, parent: ptcParent }) !== undefined,
+      `nested ${deniedNested} must be denied`,
+    )
+  }
 })
 
 test('isReadOnlyShellCommand permits strictly read-only inspection and blocks mutations', () => {
@@ -650,6 +820,86 @@ test('runAgenticHandoff forwards parent abort and rethrows instead of falling ba
     )
     assert.deepEqual(cancelledCause, { kind: 'parent' })
     assert.equal(disposed, true)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('runAgenticHandoff registers canonical writable root on sandboxPolicy and lifts read-only mode for the sidechat only', async () => {
+  resetLiveRegistry()
+  const dshHome = await makeTempDir('bc-dsh-sandbox-')
+  const { session: parentSession } = createSampleSession('sess-sandbox-1', dshHome)
+  const ctx = new Context()
+  const parentAgent = { id: parentSession.id, ctx, session: parentSession, options: {} } as unknown as Agent
+
+  const registeredRoots: Array<{ sessionId: string; dir: string }> = []
+  let rootDisposeCalls = 0
+  let childSessionRef: Session | undefined
+
+  ctx.provide('sessionData', stubSessionDataService())
+  ctx.provide('agents', {
+    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+      const childSession = ConcreteSession.fromData(data, { mode: 'create' })
+      childSessionRef = childSession
+      const childCtx = ctx.extend({})
+      childCtx.provide('sandboxPolicy', {
+        resolve: () => ({ mode: 'read-only' }),
+        registerWritableRoot: (session: Session, directory: string) => {
+          registeredRoots.push({ sessionId: session.id, dir: directory })
+          return () => {
+            rootDisposeCalls += 1
+          }
+        },
+      })
+      let targetPath = ''
+      const childAgent = {
+        id: childSession.id,
+        ctx: childCtx,
+        session: childSession,
+        model: { select: () => undefined },
+        followup: (msg: { content: readonly { type: string; text?: string }[] }) => {
+          const match = /EXACT file path: `([^`]+)`/.exec(msg.content[0]?.text ?? '')
+          targetPath = match?.[1] ?? ''
+        },
+        steer: () => undefined,
+        cancel: () => undefined,
+        whenIdle: async () => {
+          await writeFile(targetPath, '# Sandbox-allowed handoff', 'utf8')
+        },
+      } as unknown as Agent
+      await options.setup?.(childCtx, childAgent)
+      return { agent: childAgent, dispose: async () => undefined }
+    },
+  })
+
+  try {
+    const result = await runAgenticHandoff({
+      ctx,
+      parentAgent,
+      boundarySeq: SessionSeq(parentSession.seq - 1),
+      target: { provider: 'p', model: 'm' },
+      instruction: (path) => agenticHandoffInstruction(path),
+      dshHome,
+    })
+    assert.ok(result !== null)
+    assert.equal(result.body, '# Sandbox-allowed handoff')
+    assert.equal(registeredRoots.length, 1)
+    assert.equal(registeredRoots[0]!.sessionId, childSessionRef?.id)
+    assert.equal(registeredRoots[0]!.dir, canonicalFilePath(result.path, dshHome).replace(/\/[^/]+$/, ''))
+    assert.equal(rootDisposeCalls, 1, 'writable root disposer must be invoked exactly once on sidechat cleanup')
+    // Child session received `sandbox/mode: workspace-write` without mutating the parent session.
+    const childEvents: SessionEvent[] = []
+    for (let s = 0; s < (childSessionRef?.seq ?? 0); s += 1) {
+      const ev = childSessionRef!.eventAt(SessionSeq(s))
+      if (ev !== undefined) childEvents.push(ev)
+    }
+    assert.ok(
+      childEvents.some((ev) => (ev as { type: string; data?: { mode?: string } }).type === 'sandbox/mode' && (ev as { data?: { mode?: string } }).data?.mode === 'workspace-write'),
+      'sidechat session should record workspace-write override when parent is read-only',
+    )
+    for (let s = 0; s < parentSession.seq; s += 1) {
+      assert.notEqual((parentSession.eventAt(SessionSeq(s)) as { type?: string } | undefined)?.type, 'sandbox/mode')
+    }
   } finally {
     await ctx.fiber.dispose()
   }
