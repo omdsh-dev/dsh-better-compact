@@ -237,9 +237,9 @@ test('toNativeConfig omits compactionRetries when the host engine drops it (DSH 
     ],
   })
 
-  const legacy = toNativeConfig(snapshot, { includeCompactionRetries: true })
+  const legacy = toNativeConfig(snapshot, { includeCompactionRetries: true }) as Record<string, unknown>
   assert.equal(legacy.compactionRetries, 2)
-  assert.equal(legacy.modelPolicies?.[0]?.compactionRetries, 3)
+  assert.equal((legacy.modelPolicies as Record<string, unknown>[])?.[0]?.compactionRetries, 3)
 
   const modern = toNativeConfig(snapshot, { includeCompactionRetries: false })
   assert.equal('compactionRetries' in modern, false)
@@ -254,7 +254,7 @@ test('nativeSupportsCompactionRetries inspects real Schemastery BasicCompactionE
   const rc4Schema = z.object({ thresholdRatio: z.number(), maxPressureFailures: z.natural() })
   assert.equal(nativeSupportsCompactionRetries(rc2Schema), true)
   assert.equal(nativeSupportsCompactionRetries(rc4Schema), false)
-  assert.equal(nativeSupportsCompactionRetries(BasicCompactionEngine.Config), true)
+  assert.equal(nativeSupportsCompactionRetries(BasicCompactionEngine.Config), false)
   assert.equal(nativeSupportsCompactionRetries(undefined), true)
   assert.equal(nativeSupportsCompactionRetries({}), true)
 })

@@ -28,10 +28,10 @@
  * returned field names are unchanged.
  */
 
-import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+import { isCompactCheckpointSource, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction'
 import type { ResolvedCompactSpec, ResolvedTargetPolicy } from '@deepseek-ai/dsh-compaction-basic'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
-import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { EpochHeader, Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import type { ConfigSnapshot, ModelPolicy } from './shared/contract.ts'
 
@@ -121,6 +121,17 @@ function resolveOverrideRetention(
     : { retainRatio: config.retainRatio as number }
 }
 
+const DEFAULT_QUOTE_RATIO = 0.16
+const DEFAULT_QUOTE_TOKENS = 32_768
+const DEFAULT_MIN_SUMMARY_TOKENS = 16_384
+const DEFAULT_MAX_SUMMARY_OMISSIONS = 3
+const DEFAULT_MAX_PRESSURE_FAILURES = 3
+const DEFAULT_SUMMARY_TOOL_RESULT_LIMITS = Object.freeze({
+  thresholdChars: 2048,
+  headChars: 1536,
+  tailChars: 448,
+})
+
 /**
  * Merge the exact provider/model override over the normalized global policy.
  * @param config - normalized plugin configuration (`readConfig`).
@@ -131,15 +142,24 @@ export function resolveTargetPolicy(config: ConfigSnapshot, target: ModelTarget)
   const override = config.modelPolicies.find(
     (policy) => policy.provider === target.provider && policy.model === target.model,
   )
+  const maxTokens = override?.maxTokens ?? config.maxTokens
   return Object.freeze({
     target: { provider: target.provider, model: target.model },
     thresholdRatio: override?.thresholdRatio ?? config.thresholdRatio,
     headroomTokens: override?.headroomTokens ?? config.headroomTokens,
+    retainTail: true,
     ...resolveOverrideRetention(override, config),
+    quoteRatio: DEFAULT_QUOTE_RATIO,
+    quoteTokens: DEFAULT_QUOTE_TOKENS,
+    quoteBeforeSummary: false,
+    includeFailedToolCalls: false,
     summarizationProvider: override?.summarizationProvider ?? config.summarizationProvider,
     summarizationModel: override?.summarizationModel ?? config.summarizationModel,
-    maxTokens: override?.maxTokens ?? config.maxTokens,
-    compactionRetries: override?.compactionRetries ?? config.compactionRetries,
+    maxTokens,
+    minSummaryTokens: Math.min(DEFAULT_MIN_SUMMARY_TOKENS, maxTokens),
+    maxSummaryOmissions: DEFAULT_MAX_SUMMARY_OMISSIONS,
+    summaryToolResultLimits: DEFAULT_SUMMARY_TOOL_RESULT_LIMITS,
+    maxPressureFailures: DEFAULT_MAX_PRESSURE_FAILURES,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
   })
 }
@@ -200,33 +220,63 @@ export function resolveCompactSpec(
   return Object.freeze({
     target: { ...policy.target },
     contextWindow,
+    retainTail: policy.retainTail,
     thresholdRatio: policy.thresholdRatio,
     thresholdTokens,
     retainTokens,
+    quoteTokens: policy.retainTail ? 0 : Math.min(policy.quoteTokens, Math.floor(contextWindow * policy.quoteRatio)),
+    quoteBeforeSummary: policy.quoteBeforeSummary,
+    includeFailedToolCalls: policy.includeFailedToolCalls,
     summarizationProvider: policy.summarizationProvider,
     summarizationModel: policy.summarizationModel,
     maxTokens: policy.maxTokens,
-    compactionRetries: policy.compactionRetries,
+    minSummaryTokens: policy.minSummaryTokens,
+    maxSummaryOmissions: policy.maxSummaryOmissions,
+    summaryToolResultLimits: policy.summaryToolResultLimits,
+    maxPressureFailures: policy.maxPressureFailures,
     maxOverflowRetries: policy.maxOverflowRetries,
   })
 }
 
+/** Whether the event is an assistant message carried by the model request. */
+function isAssistantReply(session: Session, event: SessionEvent | undefined): boolean {
+  if (event?.type !== 'assistant/message') return false
+  return typeof session.deriveEventMessage === 'function' ? session.deriveEventMessage(event) !== null : true
+}
+
+/** Index of an assistant message whose tool results no later assistant message has read. */
+function unreadStepIndex(session: Session, surfaceNodes: readonly SessionSeq[]): number | undefined {
+  let assistantIdx = -1
+  let resultIdx = -1
+  for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+    const event = session.eventAt(surfaceNodes[i] as SessionSeq)
+    if (resultIdx < 0 && event?.type === 'tool/result') resultIdx = i
+    if (assistantIdx < 0 && isAssistantReply(session, event)) assistantIdx = i
+    if (assistantIdx >= 0 && resultIdx >= 0) break
+  }
+  if (assistantIdx < 0 || resultIdx < assistantIdx) return undefined
+  return toolPairingBalancedAfter(session, surfaceNodes[resultIdx] as SessionSeq) ? assistantIdx : undefined
+}
+
 /**
- * Resolve the next compaction range: the oldest balanced span that leaves a
- * priced recent tail and never splits a tool-call/result pair. A
- * `system/message` at surface node 0 is never inside the range.
+ * Resolve the next compaction range: the oldest answered span that leaves a
+ * priced recent tail and never splits a tool-call/result pair or an unread
+ * tool-result step. A `system/message` at surface node 0 is never inside the
+ * range.
  *
- * Mirrors the upstream selection rule (adapted DSH MIT; see NOTICE).
+ * Mirrors the upstream 0.4.0-rc.1 selection rule (adapted DSH MIT; see NOTICE).
  *
  * @param session - session with an authoritative current surface.
  * @param measurement - token-meter measurement for that surface.
  * @param retainTokens - minimum recent-tail budget retained verbatim.
+ * @param keepUnread - whether unread tool results stay behind the compacted range (default `true`).
  * @returns inclusive surface seq range.
  */
 export function selectCompactableRange(
   session: Session,
   measurement: TokenMeasurement,
   retainTokens: number,
+  keepUnread = true,
 ): { start: SessionSeq; end: SessionSeq } | null {
   const pricedNodes = measurement.nodes
   if (pricedNodes.length === 0) return null
@@ -239,16 +289,20 @@ export function selectCompactableRange(
   }
   const head = session.eventAt(surfaceNodes[0] as SessionSeq)
   const firstIdx = head?.type === 'system/message' ? 1 : 0
+  const unreadIdx = keepUnread ? unreadStepIndex(session, surfaceNodes) : undefined
   let accumulated = 0
   let keepFromIdx = pricedNodes.length
-  for (let index = pricedNodes.length - 1; index >= 0; index -= 1) {
-    accumulated += pricedNodes[index]!.tokens
-    keepFromIdx = index
-    if (accumulated >= retainTokens) break
+  while (keepFromIdx > firstIdx && (keepFromIdx > (unreadIdx ?? pricedNodes.length) || accumulated < retainTokens)) {
+    keepFromIdx -= 1
+    accumulated += pricedNodes[keepFromIdx]!.tokens
   }
-  if (keepFromIdx <= firstIdx) return null
   while (keepFromIdx > firstIdx) {
-    if (toolPairingBalancedBefore(session, surfaceNodes[keepFromIdx] as SessionSeq)) break
+    const seq = surfaceNodes[keepFromIdx - 1] as SessionSeq
+    const event = session.eventAt(seq)
+    const answered = isAssistantReply(session, event)
+      || event?.type === 'tool/result'
+      || (keepFromIdx === unreadIdx && !(event?.type === 'user/message' && isCompactCheckpointSource(event.data?.source)))
+    if (answered && toolPairingBalancedAfter(session, seq)) break
     keepFromIdx -= 1
   }
   if (keepFromIdx <= firstIdx) return null

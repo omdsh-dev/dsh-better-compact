@@ -441,7 +441,7 @@ export function apply(ctx: Context, config: unknown = {}): void {
   // connection fence, so the read-only routes are simply not registered.
   // Waiting for both services makes "no connection" fail closed instead of
   // exposing an unauthenticated read route.
-  ctx.inject(['webServer', 'connection', 'connection.authentication'], (inner) => {
+  ctx.inject(['webServer', 'connection', 'connection:authentication'], (inner) => {
     if (typeof inner.connection?.admit !== 'function') {
       inner.logger?.warn?.('dsh-better-compact: read-only API routes disabled because the Host connection fence is unavailable')
       return

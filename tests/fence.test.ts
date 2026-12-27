@@ -131,7 +131,7 @@ test('the route registration waits for both webServer and connection', () => {
   })
   apply(ctx, { mode: 'goal' })
   assert.deepEqual(injections[0], ['settings'])
-  assert.deepEqual(injections[1], ['webServer', 'connection', 'connection.authentication'])
+  assert.deepEqual(injections[1], ['webServer', 'connection', 'connection:authentication'])
   // The gated callback body never ran, so no route effect was registered.
   assert.equal(effects.includes('unreachable'), false)
   assert.ok(provided.betterCompactConfig)

@@ -220,7 +220,7 @@ type DynamicListener = (this: unknown, ...args: any[]) => any
 type DynamicOn = (
   event: string,
   listener: DynamicListener,
-  options?: boolean | EventOptions,
+  options?: EventOptions,
 ) => () => boolean
 
 /** One validated inclusive span of current surface positions. */
@@ -482,9 +482,16 @@ function buildSummarizationInput(
       return event === undefined ? null : session.deriveEventMessage(event)
     })
     .filter((message): message is Message => message !== null && !isEmptyCompactPlaceholder(message))
+  const messages = system === null ? regionMessages : [system, ...regionMessages]
+  let inputTokens = 0
+  for (const message of messages) inputTokens += estimateMessage(message)
+  if (header?.tools !== undefined) {
+    inputTokens += estimateToolsTokens({ tools: [...header.tools] } as ToolsHeader)
+  }
   return {
     ...(header?.tools === undefined ? {} : { tools: header.tools }),
-    messages: system === null ? regionMessages : [system, ...regionMessages],
+    messages,
+    inputTokens,
   }
 }
 
@@ -543,8 +550,8 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     // 2. An internal agentic compaction sidechat never triggers recursive compaction.
     let engine: BetterCompactEngine
     const engineCtx = ctx.extend({
-      on(event: string, listener: DynamicListener, options?: boolean | EventOptions): () => boolean {
-        if (!['agent/pre-step', 'agent/request', 'agent/request-error'].includes(event)) {
+      on(event: string, listener: DynamicListener, options?: EventOptions): () => boolean {
+        if (!['agent/pre-step', 'agent/request', 'agent/request-error', 'agent/request-finish'].includes(event)) {
           return (ctx.on as DynamicOn)(event, listener, options)
         }
         return (ctx.on as DynamicOn)(event, function (this: unknown, payload: GatedEventPayload, next: NextContinuation) {
@@ -566,6 +573,35 @@ export class BetterCompactEngine extends BasicCompactionEngine {
     this.mode = snapshot.mode
     this.rowConfigEmpty = Object.keys(rowConfig ?? {}).length === 0
 
+    // DSH 0.4.0-rc.1 routes automatic step-pressure and model-switch compaction
+    // through BasicCompactionEngine's internal `compactRange()` instead of
+    // calling `compactRegion()`. Bridge `current-turn` calls back to
+    // `compactRegion()` in enhanced modes so handoff / pre-handoff / custom
+    // framing and placement apply consistently across all triggers.
+    const baseCompactRange = (this as unknown as {
+      compactRange?: (
+        start: SessionSeq,
+        end: SessionSeq,
+        agent: Agent,
+        options: { owner?: 'current-turn' | null },
+        signal?: AbortSignal,
+      ) => Promise<CompactionResult>
+    }).compactRange
+    if (typeof baseCompactRange === 'function') {
+      ;(this as unknown as { compactRange: typeof baseCompactRange }).compactRange = async (
+        start,
+        end,
+        agent,
+        options,
+        signal,
+      ) => {
+        if (this.mode === 'native' || options?.owner !== 'current-turn') {
+          return await baseCompactRange.call(this, start, end, agent, options, signal)
+        }
+        return await this.compactRegion(start, end, agent, signal)
+      }
+    }
+
     // Strip empty handoff placeholder nodes from outgoing LLM requests before
     // other `llm/stream` listeners run (`prepend: true`) so middleware runs once
     // on the stripped request and no adapter sees a content-less user turn.
@@ -573,7 +609,7 @@ export class BetterCompactEngine extends BasicCompactionEngine {
       ctx.on(
         'llm/stream',
         (options, next) => {
-          if (!options.messages.some(isEmptyCompactPlaceholder)) return next()
+          if (!Array.isArray(options?.messages) || !options.messages.some(isEmptyCompactPlaceholder)) return next()
           const filteredMessages: RequestMessage[] = options.messages.filter(
             (message) => !isEmptyCompactPlaceholder(message),
           )
@@ -864,7 +900,7 @@ export class BetterCompactEngine extends BasicCompactionEngine {
    */
   _estimateRequest(input: SummarizationInput, instruction: string): number {
     let tokens = 0
-    for (const message of input.messages) tokens += estimateMessage(message)
+    for (const message of input.messages) tokens += estimateMessage(message as Message)
     tokens += estimateMessage(instructionMessage(instruction))
     if (this.snapshot.cachePriority && input.tools !== undefined) {
       tokens += estimateToolsTokens({ tools: [...input.tools] } as ToolsHeader)

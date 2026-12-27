@@ -246,7 +246,7 @@ test('buildBudgetPreview uses mode-appropriate checkpoint framing tokens and rep
     event('request/header', { header, reason: 'initial' }, 0),
     event('system/message', { role: 'system', content: text('sys') }, 1),
     event('user/message', { role: 'user', id: 'u1', content: text('a'), source: { kind: 'user' } }, 2),
-    event('user/message', { role: 'user', id: 'u2', content: text('b'), source: { kind: 'user' } }, 3),
+    event('assistant/message', { message: { role: 'assistant', content: text('b') } }, 3),
     event('user/message', { role: 'user', id: 'u3', content: text('c'), source: { kind: 'user' } }, 4),
   ]
   const session = fakeSession(events, header)
@@ -421,7 +421,7 @@ test('inspectPlugin inspects a live session without calling LLM and keeps handof
     event('request/header', { header: { config: { provider: 'p', model: 'm', maxTokens: 20 }, tools: [] }, reason: 'initial' }, 0),
     event('system/message', { role: 'system', content: text('sys') }, 1),
     event('user/message', { role: 'user', id: 'u1', content: text('a'), source: { kind: 'user' } }, 2),
-    event('user/message', { role: 'user', id: 'u2', content: text('b'), source: { kind: 'user' } }, 3),
+    event('assistant/message', { message: { role: 'assistant', content: text('b') } }, 3),
     event('user/message', { role: 'user', id: 'u3', content: text('c'), source: { kind: 'user' } }, 4),
     event('compaction/start', { compactionId: 'c1', turn: null }, 5),
     event('compaction/summary', {

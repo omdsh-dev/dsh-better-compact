@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentHandle, CreateAgentFromDataOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentStartOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { ReasoningEffortId, TokenUsage } from '@deepseek-ai/dsh-llm'
 import {
@@ -78,7 +78,7 @@ export interface AgenticHandoffResult {
 
 /** Structural `agents` face required to spawn an in-memory sidechat. */
 interface SidechatAgentsService {
-  createFromData(data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle>
+  createFromData(data: SessionData, options?: AgentStartOptions): Promise<AgentHandle>
 }
 
 /** Structural `agentPresets` face used to inherit the parent's exact preset revision. */
@@ -1341,10 +1341,9 @@ export async function runAgenticHandoff(
     }
 
     handle = await agents.createFromData(childData, {
-      mode: 'create',
       agentOptions,
       ...(signal === undefined ? {} : { signal }),
-      setup: (childCtx, childAgent) => {
+      setup: (childCtx: Context, childAgent: Agent) => {
         // 1. Reuse the parent's exact preset revision (keeps tools & system prompt identical for KV cache).
         const presets = optionalService<SidechatAgentPresetsService>(ctx, 'agentPresets')
         if (

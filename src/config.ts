@@ -715,7 +715,7 @@ export function toNativeConfig(
   snapshot: ConfigSnapshot,
   options: NativeConfigOptions = {},
 ): BasicCompactionConfig {
-  const includeCompactionRetries = options.includeCompactionRetries ?? true
+  const includeCompactionRetries = options.includeCompactionRetries ?? false
   // `readConfig` guarantees exactly one retention form, while the snapshot type
   // keeps both as `number | null` because a live row may declare either one.
   const retention =
@@ -730,6 +730,7 @@ export function toNativeConfig(
   return {
     thresholdRatio: snapshot.thresholdRatio,
     headroomTokens: snapshot.headroomTokens,
+    retainTail: true,
     ...retention,
     summarizationProvider: snapshot.summarizationProvider,
     summarizationModel: snapshot.summarizationModel,

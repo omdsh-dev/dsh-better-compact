@@ -16,7 +16,7 @@ import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import type { SessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { Session as ConcreteSession } from '@deepseek-ai/dsh-session-store'
 import { createSystemMessage, createUserMessage, createAssistantMessage } from '@deepseek-ai/dsh-llm'
-import type { Agent, CreateAgentFromDataOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentStartOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import {
   AGENTIC_FIRST_NUDGE_STEP,
   AGENTIC_MAX_STEPS,
@@ -417,7 +417,7 @@ test('runAgenticHandoff forks in-memory, preserves preset/model/effort, enforces
   } as unknown as Agent
 
   let capturedData: SessionData | undefined
-  let capturedOptions: CreateAgentFromDataOptions | undefined
+  let capturedOptions: AgentStartOptions | undefined
   let composedFromParent = false
   let selectedModel: ModelSelection | undefined
   let installedGuard: CompactionToolGuard | undefined
@@ -433,7 +433,7 @@ test('runAgenticHandoff forks in-memory, preserves preset/model/effort, enforces
     },
   })
   ctx.provide('agents', {
-    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+    createFromData: async (data: SessionData, options: AgentStartOptions) => {
       capturedData = data
       capturedOptions = options
       const childSession = ConcreteSession.fromData(data, { mode: 'create' })
@@ -523,7 +523,7 @@ test('runAgenticHandoff forks in-memory, preserves preset/model/effort, enforces
     assert.equal(capturedData instanceof ArraySessionData, true, 'sidechat must use in-memory ArraySessionData')
     assert.equal(capturedData?.header.origin, 'side')
     assert.equal(capturedData?.header.parentSession, parentSession.id)
-    assert.equal(capturedOptions?.mode, 'create')
+    assert.ok(capturedOptions !== undefined)
     assert.equal(sidechatWasMarkedDuringRun, true, 'sidechat must be marked during run to prevent recursive compaction')
     assert.equal(disposed, true, 'handle must always be disposed')
     assert.equal(isCompactionSidechat(capturedData!.header.id), false, 'sidechat mark must be cleaned up after dispose')
@@ -553,7 +553,7 @@ test('runAgenticHandoff forks at pre-recent boundary for agentic-pre-handoff', a
 
   ctx.provide('sessionData', stubSessionDataService())
   ctx.provide('agents', {
-    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+    createFromData: async (data: SessionData, options: AgentStartOptions) => {
       const childSession = ConcreteSession.fromData(data, { mode: 'create' })
       inheritedTexts = childSession
         .deriveMessages()
@@ -616,7 +616,7 @@ test('runAgenticHandoff fires step 10 first nudge, step 12 final nudge, and forc
 
   ctx.provide('sessionData', stubSessionDataService())
   ctx.provide('agents', {
-    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+    createFromData: async (data: SessionData, options: AgentStartOptions) => {
       const childSession = ConcreteSession.fromData(data, { mode: 'create' })
       const childCtx = ctx.extend({})
       let preStepHandler: ((payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
@@ -700,7 +700,7 @@ test('runAgenticHandoff steers first and final nudges on premature agent/turn-st
 
   ctx.provide('sessionData', stubSessionDataService())
   ctx.provide('agents', {
-    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+    createFromData: async (data: SessionData, options: AgentStartOptions) => {
       const childSession = ConcreteSession.fromData(data, { mode: 'create' })
       const childCtx = ctx.extend({})
       let turnStoppingHandler: (() => Promise<void>) | undefined
@@ -772,7 +772,7 @@ test('runAgenticHandoff forwards parent abort and rethrows instead of falling ba
 
   ctx.provide('sessionData', stubSessionDataService())
   ctx.provide('agents', {
-    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+    createFromData: async (data: SessionData, options: AgentStartOptions) => {
       const childSession = ConcreteSession.fromData(data, { mode: 'create' })
       const childCtx = ctx.extend({})
       let releaseIdle: (() => void) | undefined
@@ -838,7 +838,7 @@ test('runAgenticHandoff registers canonical writable root on sandboxPolicy and l
 
   ctx.provide('sessionData', stubSessionDataService())
   ctx.provide('agents', {
-    createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+    createFromData: async (data: SessionData, options: AgentStartOptions) => {
       const childSession = ConcreteSession.fromData(data, { mode: 'create' })
       childSessionRef = childSession
       const childCtx = ctx.extend({})

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
-import type { Agent, CreateAgentFromDataOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentStartOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -321,7 +321,10 @@ test('default mode is handoff and legacy goal mode maps cleanly to handoff', asy
 test('native mode delegates summarize, compactRegion, and compactNow untouched', async () => {
   resetLiveRegistry()
   const calls: CapturedRequest[] = []
-  const llm = { stream: (options: CapturedRequest) => { calls.push(options); return streamOf('native summary')() } }
+  const llm = {
+    resolveModelInfo: async () => ({ provider: 'p', id: 'm', context: { contextWindow: 128000 } }),
+    stream: (options: CapturedRequest) => { calls.push(options); return streamOf('native summary')() },
+  }
   const prototype = BasicCompactionEngine.prototype as unknown as {
     summarize: (this: unknown, ...args: unknown[]) => Promise<unknown>
   }
@@ -333,8 +336,8 @@ test('native mode delegates summarize, compactRegion, and compactNow untouched',
   }
   const { engine, dispose } = await makeEngine(normalized({ mode: 'native' }), { llm })
   try {
-    const agent = fakeAgent()
-    const result = await engine.summarize(asInput({ messages: [{ role: 'system', content: text('sys') }] }), asAgent(agent))
+    const agent = { ...fakeAgent(), model: { current: () => ({ provider: 'p', model: 'm' }) } }
+    const result = await engine.summarize(asInput({ messages: [{ role: 'system', content: text('sys') }], inputTokens: 10 }), asAgent(agent))
     assert.equal(inherited, 1)
     assert.equal(calls.length, 1)
     assert.equal(result.llmStreamCall, true)
@@ -603,13 +606,12 @@ test('manual compactNow uses retainTokens=0, replaces directly when no tail exis
     assert.equal(flushCalls, 1)
     assert.equal(followupCalls, 0, 'manual /compact must NEVER schedule an automatic continuation')
 
-    // selectCompactableRange(..., 0) retains the single final surface node verbatim;
-    // handoff placement puts the checkpoint after it: [system, finalReply, checkpoint].
+    // DSH 0.4.0-rc.1 selectCompactableRange(..., 0) compacts all answered history
+    // with no retained tail, so handoff replaces directly: [system, checkpoint].
     const derived = conv.session.deriveMessages().filter((m) => !isEmptyCompactPlaceholder(m))
-    assert.equal(derived.length, 3)
+    assert.equal(derived.length, 2)
     assert.equal(derived[0]!.role, 'system')
-    assert.equal((derived[1]!.content[0] as { text: string }).text, 'Recent tail assistant reply')
-    assert.equal(derived[2]!.source.kind, 'compact-checkpoint')
+    assert.equal(derived[1]!.source.kind, 'compact-checkpoint')
   } finally {
     await dispose()
     await conv.ctx.fiber.dispose()
@@ -635,7 +637,7 @@ test('reasoningEffort inherits session effort when following session model, omit
   // Case 1: following session model + empty reasoningEffort -> inherits agent.model.current().reasoningEffort!
   const first = await makeEngine(normalized({ mode: 'handoff', reasoningEffort: '' }), { llm })
   try {
-    const agent = fakeAgent()
+    const agent = { ...fakeAgent(), model: { current: () => ({ provider: 'p', model: 'm' }) } }
     agent.model = { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) }
     await first.engine.summarize(asInput({ messages: [] }), asAgent(agent))
     assert.equal(calls.at(-1)!.reasoningEffort, 'high')
@@ -646,7 +648,7 @@ test('reasoningEffort inherits session effort when following session model, omit
   // Case 2: following session model + empty reasoningEffort -> inherits requestHeader().config.reasoningEffort when agent.model absent!
   const second = await makeEngine(normalized({ mode: 'handoff', reasoningEffort: '' }), { llm })
   try {
-    const agent = fakeAgent()
+    const agent = { ...fakeAgent(), model: { current: () => ({ provider: 'p', model: 'm' }) } }
     agent.session.requestHeader = () => ({ config: { provider: 'p', model: 'm', reasoningEffort: 'low' }, tools: [] })
     await second.engine.summarize(asInput({ messages: [] }), asAgent(agent))
     assert.equal(calls.at(-1)!.reasoningEffort, 'low')
@@ -665,7 +667,7 @@ test('reasoningEffort inherits session effort when following session model, omit
     { llm },
   )
   try {
-    const agent = fakeAgent()
+    const agent = { ...fakeAgent(), model: { current: () => ({ provider: 'p', model: 'm' }) } }
     agent.model = { current: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }) }
     await third.engine.summarize(asInput({ messages: [] }), asAgent(agent))
     assert.equal(calls.at(-1)!.provider, 'other-p')
@@ -823,7 +825,7 @@ test('custom mode supports handoff/pre-handoff placement, customSummaryPrefix, o
         },
         sessionData: stubSessionDataService(),
         agents: {
-          createFromData: async (data: SessionData, options: CreateAgentFromDataOptions) => {
+          createFromData: async (data: SessionData, options: AgentStartOptions) => {
             const childSession = ConcreteSession.fromData(data, { mode: 'create' })
             const childCtx = conv.ctx.extend({})
             let targetPath = ''

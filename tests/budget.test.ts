@@ -113,37 +113,41 @@ test('capacity and retention conflicts are actionable BudgetConfigError values',
   )
 })
 
-test('selectCompactableRange retains the priced recent tail', () => {
+test('selectCompactableRange retains the priced recent tail and ends at answered turns', () => {
   const session = fakeSession([
     { type: 'system/message', content: text('system') },
     { type: 'user/message', content: text('a') },
+    { type: 'assistant/message', content: text('ra') },
     { type: 'user/message', content: text('b') },
+    { type: 'assistant/message', content: text('rb') },
     { type: 'user/message', content: text('c') },
   ])
-  const measurement = fakeMeasurement(session, [10, 100, 100, 100])
-  // retain 150: accumulate node3 (100), node2 (200) -> keepFromIdx 2.
-  const range = selectCompactableRange(session, measurement, 150)
-  assert.deepEqual(range, { start: 1, end: 1 })
-  // retain 0 keeps only the newest node; compact the rest.
-  assert.deepEqual(selectCompactableRange(session, measurement, 0), { start: 1, end: 2 })
+  const measurement = fakeMeasurement(session, [10, 100, 100, 100, 100, 100])
+  // retain 250: accumulates nodes 5 (100), 4 (200), 3 (300) -> keepFromIdx 3, ending at answered node 2.
+  const range = selectCompactableRange(session, measurement, 250)
+  assert.deepEqual(range, { start: 1, end: 2 })
+  // retain 0 compacts through the last answered assistant reply (node 4), leaving unanswered user input (node 5).
+  assert.deepEqual(selectCompactableRange(session, measurement, 0), { start: 1, end: 4 })
   // retain 10000 cannot keep the whole surface: no earlier span remains.
   assert.equal(selectCompactableRange(session, measurement, 10000), null)
 })
 
-test('selectCompactableRange never splits a tool-call/result pair', () => {
+test('selectCompactableRange never splits a tool-call/result pair or unread tool step', () => {
   const session = fakeSession([
     { type: 'user/message', content: text('a') },
+    { type: 'assistant/message', content: text('ra') },
     { type: 'assistant/message', content: [{ type: 'tool-call', id: 't1', name: 'x', arguments: '{}' }] },
     { type: 'tool/result', content: text('r') },
     { type: 'user/message', content: text('b') },
   ])
-  const measurement = fakeMeasurement(session, [10, 20, 30, 40])
-  // retain 0 -> keepFromIdx 3 is balanced; range [0,2] would split nothing?
-  // The cut before node 3 is after the tool result, so it is balanced:
-  assert.deepEqual(selectCompactableRange(session, measurement, 0), { start: 0, end: 2 })
-  // retain 45 keeps node3 (40) and needs node2 too (70), whose leading cut is
-  // inside the tool pair, so selection walks back to the balanced cut at node1.
-  assert.deepEqual(selectCompactableRange(session, measurement, 45), { start: 0, end: 0 })
+  const measurement = fakeMeasurement(session, [10, 15, 20, 30, 40])
+  // With keepUnread=true (default), the unread tool call+result (nodes 2..3) stay behind the range -> ends at node 1.
+  assert.deepEqual(selectCompactableRange(session, measurement, 0), { start: 0, end: 1 })
+  // With keepUnread=false, retain 0 compacts through tool/result node 3, leaving unanswered user node 4.
+  assert.deepEqual(selectCompactableRange(session, measurement, 0, false), { start: 0, end: 3 })
+  // With keepUnread=false, retain 45 keeps node 4 (40) + node 3 (70), which would split the tool pair,
+  // so selection walks back past the tool pair to answered assistant node 1.
+  assert.deepEqual(selectCompactableRange(session, measurement, 45, false), { start: 0, end: 1 })
 })
 
 test('selectCompactableRange is a no-op without a system head or with one node', () => {
